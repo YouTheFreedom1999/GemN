@@ -1,0 +1,19 @@
+[[nodes]]
+name = "cpu"
+kind = "source"
+chip = 0
+core = 0
+
+[[nodes]]
+name = "memory"
+kind = "sink"
+chip = 1
+core = 0
+
+[[links]]
+from = "cpu"
+out = 0
+to = "memory"
+input = 0
+latency = 7
+bytes_per_tick = 4

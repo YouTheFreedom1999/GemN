@@ -1,0 +1,34 @@
+[package]
+name = "gemn"
+version = "0.1.0"
+edition = "2024"
+description = "Deterministic discrete-event simulation with conservative parallel domains"
+publish = false
+
+[features]
+default = []
+config = ["dep:serde", "dep:toml"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+toml = { version = "0.9", optional = true }
+
+[[example]]
+name = "credit"
+test = true
+
+[[example]]
+name = "router"
+test = true
+
+[[example]]
+name = "scale"
+test = true
+
+[[example]]
+name = "topology"
+test = true
+required-features = ["config"]
+
+[profile.release]
+overflow-checks = true
