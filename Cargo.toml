@@ -45,3 +45,7 @@ test = true
 [[example]]
 name = "handshake"
 test = true
+
+[[example]]
+name = "forwarder"
+test = true
