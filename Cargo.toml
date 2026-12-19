@@ -32,3 +32,16 @@ required-features = ["config"]
 
 [profile.release]
 overflow-checks = true
+
+[[example]]
+name = "assembly"
+required-features = ["config"]
+test = true
+
+[[example]]
+name = "clocked"
+test = true
+
+[[example]]
+name = "handshake"
+test = true

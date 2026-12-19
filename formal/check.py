@@ -1,4 +1,4 @@
-"""Run the small GemN model and check that each injected fault is detected."""
+"""Run GemN models and check that each injected fault is detected."""
 
 import argparse
 import os
@@ -13,17 +13,21 @@ def main():
     parser.add_argument("--verbose", action="store_true", help="include TLC traces")
     args = parser.parse_args()
     jar = args.jar.resolve(strict=True)
-    for config, invariant in [
-        ("GemN", None),
-        ("TooWide", "NoLate"),
-        ("EarlyCredit", "OnTime"),
-        ("ForgetDebit", "OneSlot"),
+    for module, config, invariant in [
+        ("GemN", "GemN", None),
+        ("GemN", "TooWide", "NoLate"),
+        ("GemN", "EarlyCredit", "OnTime"),
+        ("GemN", "ForgetDebit", "OneSlot"),
+        ("Backpressure", "Backpressure", None),
+        ("Backpressure", "DropBusy", "Kept"),
+        ("Backpressure", "DebitBusy", "Balance"),
+        ("Backpressure", "MissWake", "OnSchedule"),
     ]:
         with tempfile.TemporaryDirectory(prefix="gemn-tlc-") as temp:
             result = subprocess.run(
                 [os.environ.get("JAVA", "java"), "-XX:+UseParallelGC", "-Xmx256m",
                  "-jar", str(jar), "-workers", "1", "-noGenerateSpecTE",
-                 "-metadir", temp, "-config", config + ".cfg", "GemN.tla"],
+                 "-metadir", temp, "-config", config + ".cfg", module + ".tla"],
                 cwd=Path(__file__).resolve().parent,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             )

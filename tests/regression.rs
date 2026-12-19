@@ -8,11 +8,18 @@ struct Token {
     hops: u8,
 }
 
-struct Hop;
+#[derive(Default)]
+struct Hop {
+    blocked: std::collections::VecDeque<Token>,
+}
 
 impl Model<Token> for Hop {
     fn on_event(&mut self, ctx: &mut Context<Token>, batch: &[Event<Token>]) -> Result<(), Error> {
+        let retry_pending = !self.blocked.is_empty();
         for e in batch {
+            if e.input == 3 {
+                continue;
+            } // a local retry, not a hop
             let Token { id, hops } = e.payload;
             if hops == 0 {
                 continue;
@@ -26,9 +33,24 @@ impl Model<Token> for Hop {
                 0 => ctx.after(0, 2, next)?,
                 1 => ctx.after(3, 2, next)?,
                 2 => ctx.send(1, next)?,
-                _ => ctx.send_bytes(0, 1 + u64::from(id % 11), next)?,
+                _ => self.blocked.push_back(next),
             }
         }
+        if let Some(&token) = self.blocked.front()
+            && ctx.ready(0)?
+        {
+            ctx.send_bytes(0, 1 + u64::from(token.id % 11), token)?;
+            self.blocked.pop_front();
+            if !self.blocked.is_empty() {
+                ctx.after(ctx.ready_at(0)? - ctx.now(), 3, Token { id: 0, hops: 0 })?;
+            }
+        } else if !self.blocked.is_empty() && !retry_pending {
+            ctx.after(ctx.ready_at(0)? - ctx.now(), 3, Token { id: 0, hops: 0 })?;
+        }
+        Ok(())
+    }
+    fn finish(&self) -> Result<(), Error> {
+        assert!(self.blocked.is_empty());
         Ok(())
     }
 }
@@ -36,7 +58,11 @@ impl Model<Token> for Hop {
 fn burst(seed: u32, partition: Partition, workers: usize) -> Vec<Event<Token>> {
     let mut sim = Simulation::new();
     for i in 0..8 {
-        sim.add(format!("N{i}"), Placement::new(i / 2, i % 2), Hop);
+        sim.add(
+            format!("N{i}"),
+            Placement::new(i / 2, i % 2),
+            Hop::default(),
+        );
     }
     for i in 0..8 {
         sim.connect(i, 0, (i + 1) % 8, 0, Link::limited(1, 4))
@@ -59,8 +85,11 @@ fn burst(seed: u32, partition: Partition, workers: usize) -> Vec<Event<Token>> {
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(report.events, 96 * 10);
-    assert!(report.windows < 200);
+    assert_eq!(
+        report.trace.iter().filter(|e| e.input != 3).count(),
+        96 * 10
+    );
+    assert!(report.outer_windows < 200);
     report.trace
 }
 
@@ -72,6 +101,7 @@ fn p05_seeded_bursts_match_under_repeated_thread_jitter() {
             for attempt in 0..20 {
                 let workers = [1, 2, 3, 4, 8][attempt % 5];
                 let r = burst(seed, mode, workers);
+                assert_eq!(reference.len(), r.len());
                 for (i, (a, b)) in reference.iter().zip(r.iter()).enumerate() {
                     assert_eq!(
                         a, b,
@@ -112,7 +142,7 @@ fn d04_crossing_at_last_representable_tick() {
 #[test]
 fn f02_zero_rate_and_invalid_limits() {
     let mut sim = Simulation::new();
-    let a = sim.add("a", Placement::new(0, 0), Hop);
+    let a = sim.add("a", Placement::new(0, 0), Hop::default());
     assert!(sim.connect(a, 0, a, 0, Link::limited(0, 0)).is_err());
     assert!(sim.connect(a, 0, a, 0, Link::limited(u64::MAX, 1)).is_err());
     assert!(
@@ -159,7 +189,7 @@ fn p06_callback_panic_cancels_a_self_scheduling_peer() {
 fn p07_budget_limits_combined_worker_batches() {
     let mut sim = Simulation::new();
     for i in 0..2 {
-        let id = sim.add(format!("p{i}"), Placement::new(i, 0), Hop);
+        let id = sim.add(format!("p{i}"), Placement::new(i, 0), Hop::default());
         sim.inject(id, 0, 0, Token { id: i, hops: 0 }).unwrap();
     }
     assert!(matches!(

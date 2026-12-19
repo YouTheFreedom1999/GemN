@@ -1,4 +1,4 @@
-use crate::{Error, Event, NodeId, Port, Tick};
+use crate::{Error, Event, NodeId, Port, Setup, Tick};
 use std::collections::BTreeMap;
 
 /// A directed link. Latency is propagation time, excluding serialization.
@@ -49,18 +49,11 @@ impl Route {
         self.link.latency + u64::from(self.link.rate.is_some())
     }
 
-    fn reserve(&mut self, now: Tick, bytes: u64) -> Result<Tick, Error> {
-        if bytes == 0 {
-            return Err(Error::Invalid("send_bytes needs at least one byte".into()));
-        }
+    fn timing(&self, now: Tick, bytes: u64) -> Result<(Tick, Tick), Error> {
         let duration = self.link.rate.map_or(0, |rate| bytes.div_ceil(rate));
-        let end = now
-            .max(self.free_at)
-            .checked_add(duration)
-            .ok_or(Error::Overflow)?;
+        let end = now.checked_add(duration).ok_or(Error::Overflow)?;
         let arrival = end.checked_add(self.link.latency).ok_or(Error::Overflow)?;
-        self.free_at = end;
-        Ok(arrival)
+        Ok((end, arrival))
     }
 }
 
@@ -71,6 +64,9 @@ pub struct Context<'a, M> {
     pub(super) id: NodeId,
     pub(super) seq: &'a mut u64,
     pub(super) outputs: &'a mut BTreeMap<Port, Route>,
+    pub(super) setup: &'a Setup,
+    pub(super) pins: &'a BTreeMap<Port, u64>,
+    pub(super) wake: &'a mut Vec<Tick>,
     pub(super) pending: &'a mut Vec<Event<M>>,
 }
 impl<M> Context<'_, M> {
@@ -84,17 +80,97 @@ impl<M> Context<'_, M> {
         self.round
     }
 
+    pub fn pin(&self, input: Port) -> Result<u64, Error> {
+        self.pins
+            .get(&input)
+            .copied()
+            .ok_or_else(|| Error::Invalid(format!("missing wire input {}:{input}", self.id)))
+    }
+    pub fn period(&self) -> Tick {
+        self.setup.period.unwrap_or(1)
+    }
+    /// Request another tick without constructing a message.
+    pub fn keep_active(&mut self) -> Result<(), Error> {
+        let period = self
+            .setup
+            .period
+            .ok_or_else(|| Error::Invalid("keep_active requires a clock".into()))?;
+        self.wake
+            .push(self.now.checked_add(period).ok_or(Error::Overflow)?);
+        Ok(())
+    }
+    pub fn ready_at(&self, out: Port) -> Result<Tick, Error> {
+        self.outputs
+            .get(&out)
+            .map(|r| r.free_at.max(self.now))
+            .ok_or_else(|| Error::Invalid(format!("{}:{out} is not connected", self.id)))
+    }
+    pub fn ready(&self, out: Port) -> Result<bool, Error> {
+        Ok(self.ready_at(out)? == self.now)
+    }
+
     pub fn send(&mut self, out: Port, payload: M) -> Result<(), Error> {
         self.send_bytes(out, 1, payload)
     }
+
+    /// A busy link is a model error for an unconditional send. Use
+    /// try_send_bytes to retain ownership and retry under backpressure.
     pub fn send_bytes(&mut self, out: Port, bytes: u64, payload: M) -> Result<(), Error> {
-        let r = self
+        match self.try_send_bytes(out, bytes, payload)? {
+            Ok(()) => Ok(()),
+            Err(_) => Err(Error::Busy {
+                node: self.id,
+                out,
+                until: self.ready_at(out)?,
+            }),
+        }
+    }
+
+    /// Ok(Err(payload)) returns the unmodified message when the link is busy.
+    /// No event, reservation or sequence number is consumed on refusal.
+    pub fn try_send_bytes(
+        &mut self,
+        out: Port,
+        bytes: u64,
+        payload: M,
+    ) -> Result<Result<(), M>, Error> {
+        let route = self
             .outputs
             .get_mut(&out)
             .ok_or_else(|| Error::Invalid(format!("{}:{out} is not connected", self.id)))?;
-        let at = r.reserve(self.now, bytes)?;
-        let (dst, input) = (r.dst, r.input);
-        self.schedule(at, dst, input, out, payload)
+        if bytes == 0 {
+            return Err(Error::Invalid("send_bytes needs at least one byte".into()));
+        }
+        if route.free_at > self.now {
+            return Ok(Err(payload));
+        }
+        // Validate *all* deadlines before committing bandwidth. A caller can
+        // handle a failed send without observing a phantom reservation.
+        let (end, at) = route.timing(self.now, bytes)?;
+        let wake = if end > self.now && self.setup.watch.contains(&out) {
+            Some(crate::clock::edge(end, self.setup.period.unwrap())?)
+        } else {
+            None
+        };
+        let (dst, input) = (route.dst, route.input);
+        self.schedule(at, dst, input, out, payload)?;
+        self.outputs.get_mut(&out).unwrap().free_at = end;
+        if let Some(t) = wake {
+            self.wake.push(t);
+        }
+        Ok(Ok(()))
+    }
+    /// Timer on input zero in units of the local clock.
+    pub fn after_cycles(&mut self, cycles: Tick, payload: M) -> Result<(), Error> {
+        self.after(
+            cycles.checked_mul(self.period()).ok_or(Error::Overflow)?,
+            0,
+            payload,
+        )
+    }
+    /// Absolute simulation timestamp on input zero.
+    pub fn at(&mut self, at: Tick, payload: M) -> Result<(), Error> {
+        self.schedule(at, self.id, 0, 0, payload)
     }
     /// Schedule an event on this node's input without consuming link bandwidth.
     pub fn after(&mut self, delay: Tick, input: Port, payload: M) -> Result<(), Error> {
@@ -110,6 +186,18 @@ impl<M> Context<'_, M> {
         out: Port,
         payload: M,
     ) -> Result<(), Error> {
+        if at < self.now || (at == self.now && self.setup.period.is_some()) {
+            return Err(Error::Invalid(format!(
+                "invalid deadline {at} from {} at tick {}",
+                self.id, self.now
+            )));
+        }
+        // A local timer must be representable on its sampling edge.
+        if dst == self.id
+            && let Some(period) = self.setup.period
+        {
+            crate::clock::edge(at, period)?;
+        }
         let round = if at == self.now {
             self.round.checked_add(1).ok_or(Error::Overflow)?
         } else {

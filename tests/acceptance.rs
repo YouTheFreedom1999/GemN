@@ -143,15 +143,22 @@ fn s05_link_serialization_and_independent_outputs() {
     let from = sim.add(
         "from",
         Placement::new(0, 0),
-        model(|ctx, _| {
-            if ctx.now() == 0 {
+        model(|ctx, _| match ctx.now() {
+            0 => {
                 ctx.send_bytes(0, 5, 1)?;
-                ctx.send_bytes(0, 4, 2)?;
-                ctx.send_bytes(0, 1, 3)?;
-                ctx.send(1, 4)
-            } else {
-                ctx.send(0, 5)
+                assert_eq!(ctx.try_send_bytes(0, 4, 2)?, Err(2));
+                assert_eq!(ctx.ready_at(0)?, 2);
+                ctx.send(1, 4)?;
+                ctx.after(2, 0, 2)
             }
+            2 => {
+                ctx.send_bytes(0, 4, 2)?;
+                assert!(matches!(ctx.send(0, 3), Err(Error::Busy { until: 3, .. })));
+                ctx.after(1, 0, 3)
+            }
+            3 => ctx.send(0, 3),
+            9 => ctx.send(0, 5),
+            _ => panic!("unexpected retry"),
         }),
     );
     let to = sim.add("to", Placement::new(0, 1), sink());

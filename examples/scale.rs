@@ -2,6 +2,7 @@
 //! 48 chips, each with 10 (core, router) pairs on a unidirectional ring.
 //! Every core originates two packets, which traverse 12 and 17 hops.
 use gemn::{Context, Error, Event, Link, Model, Options, Partition, Placement, Report, Simulation};
+use gemn::{Setup, components::Fifo};
 use std::time::Instant;
 
 const PER_CHIP: usize = 10;
@@ -58,29 +59,49 @@ impl Model<Packet> for Core {
     }
 }
 
-struct Router;
+struct Router {
+    waiting: Fifo<Packet>,
+}
 impl Model<Packet> for Router {
-    fn on_event(
-        &mut self,
-        ctx: &mut Context<Packet>,
-        batch: &[Event<Packet>],
-    ) -> Result<(), Error> {
+    fn setup(&self, s: &mut Setup) {
+        s.clock(1);
+        s.watch_link(1);
+    }
+    fn tick(&mut self, ctx: &mut Context<Packet>, batch: &[Event<Packet>]) -> Result<(), Error> {
         for e in batch {
             let Packet {
                 origin,
                 stream,
                 left,
             } = e.payload;
-            let out = if left == 0 { 0 } else { 1 };
-            ctx.send_bytes(
-                out,
-                8,
-                Packet {
+            if left == 0 {
+                ctx.send_bytes(
+                    0,
+                    8,
+                    Packet {
+                        origin,
+                        stream,
+                        left,
+                    },
+                )?;
+            } else {
+                self.waiting.push(Packet {
                     origin,
                     stream,
-                    left: left.saturating_sub(1),
-                },
-            )?;
+                    left: left - 1,
+                })?;
+            }
+        }
+        if ctx.ready(1)?
+            && let Some(packet) = self.waiting.pop()
+        {
+            ctx.send_bytes(1, 8, packet)?;
+        }
+        Ok(())
+    }
+    fn finish(&self) -> Result<(), Error> {
+        if !self.waiting.is_empty() {
+            return Err(Error::Model("undelivered queue".into()));
         }
         Ok(())
     }
@@ -99,7 +120,13 @@ fn network() -> Result<Simulation<Packet>, Error> {
                 received: [false; 2],
             },
         );
-        let router = sim.add(format!("R{i}"), place, Router);
+        let router = sim.add(
+            format!("R{i}"),
+            place,
+            Router {
+                waiting: Fifo::new(32)?,
+            },
+        );
         pairs.push((core, router));
     }
     for (i, &(core, router)) in pairs.iter().enumerate() {
@@ -141,11 +168,12 @@ fn run(partition: Partition, workers: usize) -> Result<Report<Packet>, Error> {
     let busy = r.stats.iter().filter(|s| s.events > 0).count();
     let max_wait = r.stats.iter().map(|s| s.waiting).max().unwrap();
     println!(
-        "{partition:6?} workers={workers:2} active={busy:2} domains={:3} events={} cross={:5} windows={:2} end={} time={elapsed:.2?} max_wait={max_wait:.2?}",
+        "{partition:6?} workers={workers:2} active={busy:2} domains={:3} events={} cross={:5} windows={:2} outer={:2} end={} time={elapsed:.2?} max_wait={max_wait:.2?}",
         r.plan.assignment.len(),
         r.events,
         r.cross_events,
         r.windows,
+        r.outer_windows,
         r.last_tick
     );
     Ok(r)
@@ -163,6 +191,11 @@ fn compare(counts: &[usize]) -> Result<(), Error> {
             );
             assert!(r.cross_events > 0);
             assert!(r.stats.iter().all(|s| s.events > 0));
+            assert_eq!(r.last_tick, base.last_tick);
+            assert_eq!(
+                r.stats.iter().map(|w| w.ticks).sum::<u64>(),
+                base.stats.iter().map(|w| w.ticks).sum::<u64>()
+            );
             assert_eq!(r.trace.len(), base.trace.len());
             for (i, (a, b)) in base.trace.iter().zip(&r.trace).enumerate() {
                 assert_eq!(a, b, "{mode:?} workers={n} event {i}");

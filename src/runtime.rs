@@ -1,13 +1,11 @@
+mod exchange;
 use crate::{Context, Error, Event, Node, NodeId, Options, Plan, Simulation, Tick};
+pub use exchange::{Synchronizer, Transport};
 use std::{
     cmp::{Ordering, Reverse},
-    collections::{BTreeMap, BinaryHeap},
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        mpsc,
-    },
-    thread,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
@@ -15,6 +13,7 @@ use std::{
 pub struct WorkerStats {
     pub events: u64,
     pub batches: u64,
+    pub ticks: u64,
     pub last_tick: Tick,
     pub active: Duration,
     /// Time blocked waiting for a command, including coordinator and idle time.
@@ -28,21 +27,26 @@ pub struct Report<M> {
     pub events: u64,
     pub last_tick: Tick,
     pub windows: u64,
+    pub outer_windows: u64,
     pub cross_events: u64,
     pub stats: Vec<WorkerStats>,
 }
 
-// Only the immutable event header determines order. No Ord bound on payloads.
-struct Queued<M>(Event<M>);
+// The heap key includes the consuming edge. An off-edge message retains its
+// true arrival time and is sampled on the first edge at or after arrival.
+struct Queued<M>(Tick, Event<M>);
 impl<M> PartialEq for Queued<M> {
     fn eq(&self, other: &Self) -> bool {
-        self.0.key() == other.0.key()
+        self.0 == other.0 && self.1.key() == other.1.key()
     }
 }
 impl<M> Eq for Queued<M> {}
 impl<M> Ord for Queued<M> {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.0.key().cmp(&self.0.key())
+        other
+            .0
+            .cmp(&self.0)
+            .then_with(|| other.1.key().cmp(&self.1.key()))
     }
 }
 impl<M> PartialOrd for Queued<M> {
@@ -51,25 +55,34 @@ impl<M> PartialOrd for Queued<M> {
     }
 }
 
+#[derive(Default)]
+struct Edge {
+    ticks: Vec<NodeId>,
+    // Re-evaluate after a commit or a one-edge input pulse, without
+    // scheduling a model tick until a watched input actually changes.
+    refresh: Vec<NodeId>,
+}
 struct Domain<M> {
     nodes: BTreeMap<NodeId, Node<M>>,
     queue: BinaryHeap<Queued<M>>,
+    // Continuous activity does not allocate a timer event per model.
+    active: BTreeMap<Tick, Edge>,
+    gates: Vec<crate::clock::Gate>,
 }
 struct Worker<M> {
     domains: BTreeMap<usize, Domain<M>>,
     stats: WorkerStats,
     trace: Vec<Event<M>>,
 }
-
 struct Control<'a> {
     opts: &'a Options,
     plan: &'a Plan,
+    bootstrap: Vec<usize>,
     remaining: AtomicU64,
     cancelled: AtomicBool,
 }
-
-// u128 permits the exclusive upper bound u64::MAX + 1, without a sentinel tick.
 struct Job<M> {
+    group: Option<usize>,
     end: u128,
     incoming: Vec<Event<M>>,
 }
@@ -77,9 +90,219 @@ struct Step<M> {
     next: Option<Tick>,
     outgoing: Vec<Event<M>>,
 }
-
 fn earlier(a: &mut Option<Tick>, t: Tick) {
     *a = Some(a.map_or(t, |old| old.min(t)));
+}
+
+impl Control<'_> {
+    fn check(&self, n: u64, name: &str, at: Tick) -> Result<(), Error> {
+        if self.cancelled.load(Relaxed) {
+            return Err(Error::Worker("cancelled".into()));
+        }
+        if self.opts.max_events != u64::MAX
+            && self
+                .remaining
+                .try_update(Relaxed, Relaxed, |r| r.checked_sub(n))
+                .is_err()
+        {
+            return Err(Error::Limit(format!("event budget at {name} tick {at}")));
+        }
+        Ok(())
+    }
+}
+
+// Only a domain owner may mutate its models, event heap and register bank.
+struct Execution<'a, 'b, M> {
+    ctl: &'a Control<'b>,
+    stats: &'a mut WorkerStats,
+    trace: &'a mut Vec<Event<M>>,
+    outgoing: &'a mut Vec<Event<M>>,
+    domain: usize,
+    end: u128,
+}
+
+impl<M> Domain<M> {
+    fn new() -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            queue: BinaryHeap::new(),
+            active: BTreeMap::new(),
+            gates: Vec::new(),
+        }
+    }
+    fn enqueue(&mut self, e: Event<M>) -> Result<(), Error> {
+        let due = match self.nodes[&e.dst].setup.period {
+            Some(period) => crate::clock::edge(e.at, period)?,
+            None => e.at,
+        };
+        self.queue.push(Queued(due, e));
+        Ok(())
+    }
+    fn next(&self) -> Option<Tick> {
+        self.queue
+            .peek()
+            .map(|q| q.0)
+            .into_iter()
+            .chain(self.active.first_key_value().map(|(&t, _)| t))
+            .min()
+    }
+
+    fn invoke(
+        &mut self,
+        exec: &mut Execution<'_, '_, M>,
+        id: NodeId,
+        now: Tick,
+        mut batch: Vec<Event<M>>,
+    ) -> Result<(), Error> {
+        let node = self.nodes.get_mut(&id).unwrap();
+        let n = batch.len() as u64;
+        // Empty active ticks also consume budget so a free-running clock
+        // cannot silently bypass the runaway-simulation guard.
+        exec.ctl.check(n.max(1), &node.name, now)?;
+        exec.stats.events += n;
+        exec.stats.batches += 1;
+        exec.stats.last_tick = exec.stats.last_tick.max(now);
+        let clock = node.setup.period;
+        let round = if clock.is_some() { 0 } else { batch[0].round };
+        let mut pending = Vec::new();
+        let mut wake = Vec::new();
+        let mut ctx = Context {
+            now,
+            round,
+            id,
+            seq: &mut node.seq,
+            outputs: &mut node.outputs,
+            pending: &mut pending,
+            setup: &node.setup,
+            pins: &node.pins,
+            wake: &mut wake,
+        };
+        if clock.is_some() {
+            exec.stats.ticks += 1;
+            node.model.tick(&mut ctx, &batch)
+        } else {
+            node.model.on_event(&mut ctx, &batch)
+        }
+        .map_err(|err| match err {
+            Error::Model(why) => {
+                Error::Model(format!("{} tick {now}, round {round}: {why}", node.name))
+            }
+            e => e,
+        })?;
+        if exec.ctl.opts.trace {
+            exec.trace.append(&mut batch);
+        }
+        for deadline in wake {
+            self.active.entry(deadline).or_default().ticks.push(id);
+        }
+        for e in pending {
+            if exec.ctl.plan.domains[e.dst] == exec.domain {
+                self.enqueue(e)?
+            } else {
+                if u128::from(e.at) < exec.end {
+                    return Err(Error::Invalid(format!(
+                        "late message {id}:{} -> {}:{} at {}",
+                        e.out, e.dst, e.input, e.at
+                    )));
+                }
+                exec.outgoing.push(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, now: Tick, exec: &mut Execution<'_, '_, M>) -> Result<(), Error> {
+        let mut samples: BTreeMap<NodeId, Vec<Event<M>>> = BTreeMap::new();
+        // Drain all delta rounds before clocked sampling. Clocked outputs are
+        // positive-delay links; same-edge dependencies use the wire graph.
+        while let Some(Queued(due, e)) = self.queue.peek() {
+            if *due != now {
+                break;
+            }
+            let (round, id) = (e.round, e.dst);
+            if round >= exec.ctl.opts.max_rounds {
+                return Err(Error::Limit(format!(
+                    "zero-delay cycle? {}:{} at tick {now}, round {round}, source {:?}:{}",
+                    self.nodes[&id].name, e.input, e.src, e.out
+                )));
+            }
+            if self.nodes[&id].setup.period.is_some() {
+                samples
+                    .entry(id)
+                    .or_default()
+                    .push(self.queue.pop().unwrap().1);
+            } else {
+                let mut batch = Vec::new();
+                while self
+                    .queue
+                    .peek()
+                    .is_some_and(|Queued(at, e)| (*at, e.round, e.dst) == (now, round, id))
+                {
+                    batch.push(self.queue.pop().unwrap().1)
+                }
+                self.invoke(exec, id, now, batch)?;
+            }
+        }
+        let edge = self.active.remove(&now).unwrap_or_default();
+        let mut active: BTreeSet<_> = edge.ticks.into_iter().collect();
+        active.extend(samples.keys().copied());
+        let refresh: BTreeSet<_> = edge.refresh.into_iter().collect();
+        let mut changed = BTreeSet::new();
+        for gate in &self.gates {
+            let (src, out) = gate.source;
+            let node = &self.nodes[&src];
+            if !refresh.contains(&src)
+                && !samples.contains_key(&src)
+                && !node.setup.outputs[&out]
+                    .iter()
+                    .any(|&p| changed.contains(&(src, p)))
+            {
+                continue;
+            }
+            let pins = crate::Pins {
+                values: &node.pins,
+                allowed: &node.setup.outputs[&out],
+            };
+            let batch = samples.get(&src).map_or(&[][..], Vec::as_slice);
+            let word = node.model.comb(out, &pins, batch)?;
+            for &(dst, input) in &gate.targets {
+                let node = self.nodes.get_mut(&dst).unwrap();
+                if node.pins.insert(input, word) != Some(word) {
+                    changed.insert((dst, input));
+                    if node.setup.sensitive.contains(&input) {
+                        active.insert(dst);
+                    }
+                }
+            }
+        }
+        // Multiple simultaneous reasons merge into one tick. No payload is
+        // coalesced. All comb expressions above saw the old register values.
+        for &id in &active {
+            self.invoke(exec, id, now, samples.remove(&id).unwrap_or_default())?;
+        }
+        for id in active {
+            let node = self.nodes.get_mut(&id).unwrap();
+            node.model.commit();
+            let repeat = node.model.active();
+            if repeat || !node.setup.outputs.is_empty() {
+                let Some(next) = now.checked_add(node.setup.period.unwrap()) else {
+                    if repeat {
+                        return Err(Error::Overflow);
+                    }
+                    // No later representable edge can sample this output.
+                    continue;
+                };
+                let edge = self.active.entry(next).or_default();
+                if repeat {
+                    edge.ticks.push(id);
+                }
+                if !node.setup.outputs.is_empty() {
+                    edge.refresh.push(id);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<M> Worker<M> {
@@ -90,7 +313,6 @@ impl<M> Worker<M> {
             trace: Vec::new(),
         }
     }
-
     fn step(&mut self, ctl: &Control<'_>, job: Job<M>) -> Result<Step<M>, Error> {
         let started = Instant::now();
         let mut result = Step {
@@ -101,234 +323,88 @@ impl<M> Worker<M> {
             self.domains
                 .get_mut(&ctl.plan.domains[e.dst])
                 .unwrap()
-                .queue
-                .push(Queued(e));
+                .enqueue(e)?;
         }
-        let mut batch = Vec::new();
-        let mut pending = Vec::new();
-        // Other domains cannot enter this worker's queues until the barrier.
-        // Pick the earliest local domain, yielding when its next tick exceeds
-        // a peer's. This also handles disjoint domains with no finite window:
-        // a self-scheduling clock must not starve a neighbor on the same worker.
+        // Earliest local domain first, even in windows with no finite end.
+        // A self-scheduling clock cannot starve another domain on this worker.
         let mut ready: BinaryHeap<_> = self
             .domains
             .iter()
-            .filter_map(|(&id, d)| d.queue.peek().map(|e| Reverse((e.0.at, id))))
+            .filter(|&(&id, _)| job.group.is_none_or(|g| ctl.plan.groups[id] == g))
+            .filter_map(|(&id, d)| d.next().map(|at| Reverse((at, id))))
             .collect();
-        while let Some(Reverse((_, domain))) = ready.pop() {
-            let Domain { nodes, queue } = self.domains.get_mut(&domain).unwrap();
-            while let Some(Queued(first)) = queue.peek() {
-                let (at, round, id) = (first.at, first.round, first.dst);
-                if u128::from(at) >= job.end {
-                    earlier(&mut result.next, at);
-                    break;
-                }
-                if ready.peek().is_some_and(|Reverse((peer, _))| at > *peer) {
-                    ready.push(Reverse((at, domain)));
-                    break;
-                }
-                if ctl.cancelled.load(Relaxed) {
-                    return Err(Error::Worker("cancelled".into()));
-                }
-                let node = nodes.get_mut(&id).unwrap();
-                if round >= ctl.opts.max_rounds {
-                    return Err(Error::Limit(format!(
-                        "zero-delay cycle? {}:{} at tick {at}, round {round}, source {:?}:{}",
-                        node.name, first.input, first.src, first.out
-                    )));
-                }
-                // A same-tick callback can only emit into a later round, so
-                // this batch cannot grow once all earlier rounds are drained.
-                while queue
-                    .peek()
-                    .is_some_and(|Queued(e)| (e.at, e.round, e.dst) == (at, round, id))
-                {
-                    batch.push(queue.pop().unwrap().0);
-                }
-                let n = batch.len() as u64;
-                if ctl.opts.max_events != u64::MAX
-                    && ctl
-                        .remaining
-                        .try_update(Relaxed, Relaxed, |r| r.checked_sub(n))
-                        .is_err()
-                {
-                    return Err(Error::Limit(format!(
-                        "event budget at {} tick {at}",
-                        node.name
-                    )));
-                }
-                self.stats.events += n;
-                self.stats.batches += 1;
-                self.stats.last_tick = self.stats.last_tick.max(at);
-                let mut ctx = Context {
-                    now: at,
-                    round,
-                    id,
-                    seq: &mut node.seq,
-                    outputs: &mut node.outputs,
-                    pending: &mut pending,
-                };
-                node.model
-                    .on_event(&mut ctx, &batch)
-                    .map_err(|err| match err {
-                        Error::Model(why) => {
-                            Error::Model(format!("{} tick {at}, round {round}: {why}", node.name))
-                        }
-                        e => e,
-                    })?;
-                if ctl.opts.trace {
-                    self.trace.append(&mut batch);
-                } else {
-                    batch.clear();
-                }
-                for e in pending.drain(..) {
-                    if ctl.plan.domains[e.dst] == domain {
-                        queue.push(Queued(e));
-                    } else {
-                        if u128::from(e.at) < job.end {
-                            return Err(Error::Invalid(format!(
-                                "late cross-domain event {}:{} -> {}:{} at {}",
-                                id, e.out, e.dst, e.input, e.at
-                            )));
-                        }
-                        result.outgoing.push(e);
-                    }
-                }
+        while let Some(Reverse((at, id))) = ready.pop() {
+            if u128::from(at) >= job.end {
+                result.next = Some(at);
+                break;
+            }
+            let d = self.domains.get_mut(&id).unwrap();
+            let mut exec = Execution {
+                ctl,
+                stats: &mut self.stats,
+                trace: &mut self.trace,
+                outgoing: &mut result.outgoing,
+                domain: id,
+                end: job.end,
+            };
+            d.advance(at, &mut exec)?;
+            if let Some(t) = d.next() {
+                ready.push(Reverse((t, id)))
             }
         }
         self.stats.active += started.elapsed();
         Ok(result)
     }
-
     fn checked_step(&mut self, ctl: &Control<'_>, job: Job<M>) -> Result<Step<M>, Error> {
         catch_unwind(AssertUnwindSafe(|| self.step(ctl, job)))
             .map_err(|_| Error::Worker("model or scheduler panicked".into()))?
     }
 }
 
-// Select the next non-empty window from BOTH the pending local events and the
-// messages crossing the barrier. No local queue is shared between workers.
-fn drive<M>(
-    plan: &Plan,
-    initial: Vec<Event<M>>,
-    mut execute: impl FnMut(Vec<Job<M>>) -> Result<Vec<Step<M>>, Error>,
-) -> Result<(u64, u64), Error> {
-    let mut next = initial.iter().map(|e| e.at).min();
-    let mut incoming: Vec<Vec<_>> = (0..plan.workers).map(|_| Vec::new()).collect();
-    let owner = |id: NodeId| plan.assignment[plan.domains[id]];
-    for e in initial {
-        incoming[owner(e.dst)].push(e)
-    }
-    let (mut windows, mut crossed) = (0, 0);
-    while let Some(start) = next.take() {
-        let end = match plan.window {
-            Some(w) => u128::from(start - start % w) + u128::from(w),
-            None => u128::from(Tick::MAX) + 1,
-        };
-        let jobs = incoming
-            .iter_mut()
-            .map(|items| Job {
-                end,
-                incoming: std::mem::take(items),
-            })
-            .collect();
-        windows += 1;
-        for done in execute(jobs)? {
-            if let Some(t) = done.next {
-                earlier(&mut next, t)
-            }
-            crossed += done.outgoing.len() as u64;
-            for e in done.outgoing {
-                earlier(&mut next, e.at);
-                incoming[owner(e.dst)].push(e);
-            }
-        }
-    }
-    Ok((windows, crossed))
-}
-
-fn parallel<M: Send>(
-    ctl: &Control<'_>,
-    workers: &mut [Worker<M>],
-    initial: Vec<Event<M>>,
-) -> Result<(u64, u64), Error> {
-    thread::scope(|scope| {
-        let (reply, results) = mpsc::channel();
-        let mut commands = Vec::new();
-        for (index, worker) in workers.iter_mut().enumerate() {
-            let (send, recv) = mpsc::channel();
-            commands.push(send);
-            let reply = reply.clone();
-            thread::Builder::new()
-                .name(format!("gemn-{index}"))
-                .spawn_scoped(scope, move || {
-                    loop {
-                        let wait = Instant::now();
-                        let Ok(job) = recv.recv() else { break };
-                        worker.stats.waiting += wait.elapsed();
-                        let step = worker.checked_step(ctl, job);
-                        let stop = step.is_err();
-                        if reply.send(step).is_err() || stop {
-                            break;
-                        }
-                    }
-                })
-                .map_err(|e| Error::Worker(e.to_string()))?;
-        }
-        drop(reply);
-        let result = drive(ctl.plan, initial, |jobs| {
-            for (tx, job) in commands.iter().zip(jobs) {
-                tx.send(job)
-                    .map_err(|_| Error::Worker("worker stopped".into()))?;
-            }
-            (0..commands.len())
-                .map(|_| {
-                    results
-                        .recv()
-                        .map_err(|_| Error::Worker("missing reply".into()))?
-                })
-                .collect()
-        });
-        // Close the channels before the scope joins. An error must never strand
-        // a peer at a fixed-size barrier, even when another model keeps firing.
-        ctl.cancelled.store(true, Relaxed);
-        drop(commands);
-        result
-    })
-}
-
 pub(super) fn run<M: Send>(
     sim: Simulation<M>,
     plan: Plan,
     opts: Options,
+    gates: Vec<crate::clock::Gate>,
 ) -> Result<Report<M>, Error> {
+    let mut workers: Vec<_> = (0..plan.workers).map(|_| Worker::new()).collect();
+    let mut bootstrap = BTreeSet::new();
+    for (id, node) in sim.nodes.into_iter().enumerate() {
+        let d = plan.domains[id];
+        let domain = workers[plan.assignment[d]]
+            .domains
+            .entry(d)
+            .or_insert_with(Domain::new);
+        if node.setup.start || !node.setup.outputs.is_empty() {
+            bootstrap.insert(d);
+            let edge = domain.active.entry(0).or_default();
+            if node.setup.start {
+                edge.ticks.push(id);
+            }
+            if !node.setup.outputs.is_empty() {
+                edge.refresh.push(id);
+            }
+        }
+        domain.nodes.insert(id, node);
+    }
+    for gate in gates {
+        let d = plan.domains[gate.source.0];
+        workers[plan.assignment[d]]
+            .domains
+            .get_mut(&d)
+            .unwrap()
+            .gates
+            .push(gate);
+    }
     let ctl = Control {
         plan: &plan,
         opts: &opts,
+        bootstrap: bootstrap.into_iter().collect(),
         remaining: AtomicU64::new(opts.max_events),
         cancelled: AtomicBool::new(false),
     };
-    let mut workers: Vec<_> = (0..plan.workers).map(|_| Worker::new()).collect();
-    for (id, node) in sim.nodes.into_iter().enumerate() {
-        let domain = plan.domains[id];
-        let worker = &mut workers[plan.assignment[domain]];
-        worker
-            .domains
-            .entry(domain)
-            .or_insert_with(|| Domain {
-                nodes: BTreeMap::new(),
-                queue: BinaryHeap::new(),
-            })
-            .nodes
-            .insert(id, node);
-    }
-    let (windows, cross_events) = if plan.workers == 1 {
-        drive(&plan, sim.initial, |mut jobs| {
-            Ok(vec![workers[0].checked_step(&ctl, jobs.pop().unwrap())?])
-        })?
-    } else {
-        parallel(&ctl, &mut workers, sim.initial)?
-    };
+    let (windows, cross_events, outer_windows) =
+        exchange::execute(&ctl, &mut workers, sim.initial)?;
     let mut trace = Vec::new();
     let mut stats = Vec::new();
     for worker in workers {
@@ -349,6 +425,7 @@ pub(super) fn run<M: Send>(
         events: stats.iter().map(|s| s.events).sum(),
         last_tick: stats.iter().map(|s| s.last_tick).max().unwrap_or(0),
         windows,
+        outer_windows,
         cross_events,
         stats,
     })
