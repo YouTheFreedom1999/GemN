@@ -58,12 +58,12 @@ pub struct System {
 
 impl System {
     /// Check topology errors before constructing any live model.
-    fn index(&self) -> Result<BTreeMap<&str, NodeId>, Error> {
-        if self.nodes.is_empty() {
+    pub(crate) fn index_nodes(nodes: &[NodeSpec]) -> Result<BTreeMap<&str, NodeId>, Error> {
+        if nodes.is_empty() {
             return Err(Error::Invalid("no nodes".into()));
         }
         let mut ids = BTreeMap::new();
-        for (i, n) in self.nodes.iter().enumerate() {
+        for (i, n) in nodes.iter().enumerate() {
             if n.name.split('.').any(|s| s.trim().is_empty())
                 || ids.insert(n.name.as_str(), i).is_some()
             {
@@ -76,37 +76,44 @@ impl System {
                 return Err(Error::Invalid(format!("empty model type for '{}'", n.name)));
             }
         }
-        let check = |name: &str, port: Port| {
-            if ids.contains_key(name) {
-                Ok(())
-            } else {
-                Err(Error::Invalid(format!("unknown endpoint {name}:{port}")))
-            }
-        };
-        let mut drivers = BTreeSet::new();
-        for e in &self.links {
-            check(&e.from, e.out)?;
-            check(&e.to, e.input)?;
-            if !drivers.insert((&e.from, e.out)) {
-                return Err(Error::Invalid(format!(
-                    "duplicate link output {}:{}",
-                    e.from, e.out
-                )));
-            }
-            if e.bytes_per_tick == Some(0) {
-                return Err(Error::Invalid(format!(
-                    "zero bandwidth at {}:{}",
-                    e.from, e.out
-                )));
-            }
-            if e.bytes_per_tick.is_some() && e.latency == Tick::MAX {
-                return Err(Error::Overflow);
-            }
+        Ok(ids)
+    }
+
+    pub(crate) fn check_endpoint(
+        ids: &BTreeMap<&str, NodeId>,
+        name: &str,
+        port: Port,
+    ) -> Result<(), Error> {
+        if ids.contains_key(name) {
+            Ok(())
+        } else {
+            Err(Error::Invalid(format!("unknown endpoint {name}:{port}")))
         }
+    }
+
+    pub(crate) fn check_link_timing(
+        from: &str,
+        out: Port,
+        latency: Tick,
+        bytes_per_tick: Option<u64>,
+    ) -> Result<(), Error> {
+        if bytes_per_tick == Some(0) {
+            return Err(Error::Invalid(format!("zero bandwidth at {from}:{out}")));
+        }
+        if bytes_per_tick.is_some() && latency == Tick::MAX {
+            return Err(Error::Overflow);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_wires(
+        ids: &BTreeMap<&str, NodeId>,
+        wires: &[WireSpec],
+    ) -> Result<(), Error> {
         let mut driven = BTreeSet::new();
-        for e in &self.wires {
-            check(&e.from, e.out)?;
-            check(&e.to, e.input)?;
+        for e in wires {
+            Self::check_endpoint(ids, &e.from, e.out)?;
+            Self::check_endpoint(ids, &e.to, e.input)?;
             if !driven.insert((&e.to, e.input)) {
                 return Err(Error::Invalid(format!(
                     "multiple wire drivers on {}:{}",
@@ -114,6 +121,24 @@ impl System {
                 )));
             }
         }
+        Ok(())
+    }
+
+    fn index(&self) -> Result<BTreeMap<&str, NodeId>, Error> {
+        let ids = Self::index_nodes(&self.nodes)?;
+        let mut drivers = BTreeSet::new();
+        for e in &self.links {
+            Self::check_endpoint(&ids, &e.from, e.out)?;
+            Self::check_endpoint(&ids, &e.to, e.input)?;
+            if !drivers.insert((&e.from, e.out)) {
+                return Err(Error::Invalid(format!(
+                    "duplicate link output {}:{}",
+                    e.from, e.out
+                )));
+            }
+            Self::check_link_timing(&e.from, e.out, e.latency, e.bytes_per_tick)?;
+        }
+        Self::check_wires(&ids, &self.wires)?;
         Ok(ids)
     }
 

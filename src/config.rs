@@ -2,7 +2,7 @@
 pub use crate::assembly::{LinkSpec, NodeSpec, System as Topology, WireSpec};
 use crate::{Error, Mapper, Options, Partition, Port, Profile, Synchronizer, Tick, Transport};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,14 +172,25 @@ impl Topology {
             }
         }
 
+        let ids = Self::index_nodes(&system.nodes)?;
+        let mut replaced = BTreeSet::new();
         let mut slots: BTreeMap<(String, Port), usize> = BTreeMap::new();
         for link in links {
             let (chips, cores) = shape(&[&link.from, &link.to], grid)?;
             if link.replace && (link.from.contains('{') || link.to.contains('{')) {
                 return Err(Error::Invalid("replace needs literal endpoints".into()));
             }
+            Self::check_link_timing(&link.from, link.out, link.latency, link.bytes_per_tick)?;
             for chip in 0..chips {
-                for (dst, out, input) in link.neighbors(chip, chips)? {
+                let neighbors = link.neighbors(chip, chips)?;
+                // A 1x1 mesh emits no links. Its endpoint templates must still resolve.
+                if neighbors.is_empty() {
+                    for core in 0..cores {
+                        Self::check_endpoint(&ids, &name(&link.from, chip, core), link.out)?;
+                        Self::check_endpoint(&ids, &name(&link.to, chip, core), link.input)?;
+                    }
+                }
+                for (dst, out, input) in neighbors {
                     for core in 0..cores {
                         charge()?;
                         let e = LinkSpec {
@@ -190,9 +201,20 @@ impl Topology {
                             latency: link.latency,
                             bytes_per_tick: link.bytes_per_tick,
                         };
+                        // Check each declaration before another one can replace it.
+                        Self::check_endpoint(&ids, &e.from, e.out)?;
+                        Self::check_endpoint(&ids, &e.to, e.input)?;
                         let key = (e.from.clone(), e.out);
                         match (slots.get(&key), link.replace) {
-                            (Some(&slot), true) => system.links[slot] = e,
+                            (Some(&slot), true) => {
+                                if !replaced.insert(slot) {
+                                    return Err(Error::Invalid(format!(
+                                        "duplicate replacement at {}:{}",
+                                        e.from, e.out
+                                    )));
+                                }
+                                system.links[slot] = e;
+                            }
                             (None, false) => {
                                 slots.insert(key, system.links.len());
                                 system.links.push(e);
@@ -228,7 +250,7 @@ impl Topology {
                 }
             }
         }
-        system.validate()?;
+        Self::check_wires(&ids, &system.wires)?;
         Ok(system)
     }
 }
