@@ -1,5 +1,6 @@
 # 在 GemN 上写模拟器
 
+- [README](README.md) 提供完整上手例子。[框架介绍](doc/INTRO.md) 解释设计哲学，[API 速查](doc/API.md) 提供接口约定。
 - [AI 建模指南](docs/AI建模指南.md) 列出模型接口、时序和交付检查项。[架构设计](docs/架构设计.md) 解释内核和跨域机制。
 - [最小例子](examples/forwarder.rs) 演示反压和单域、多域对照。[双出口 Router](tests/router_flow.rs) 演示仲裁、多播、额度跟踪和错误定位。
 - 先写出端口、时钟、容量、同拍读写和反馈规则，列出手算时间线。硬件模型通过 `Context` 收发，线程与分域放在运行选项中。

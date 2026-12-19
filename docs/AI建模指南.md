@@ -2,7 +2,7 @@
 
 **交付目标**　给定同一硬件、初态和输入，单域、按 Chip、按 Core 运行的事件、采样时间、授权顺序和最终状态一致。模型只描述硬件行为。线程归属和消息交换由框架处理。
 
-[代码仓库](https://github.com/YouTheFreedom1999/GemN) · [内核架构](架构设计.md) · [测试与验收](验收方案.md) · [接口源码](../src/lib.rs)
+[代码仓库](https://github.com/YouTheFreedom1999/GemN) · [内核架构](架构设计.md) · [测试与验收](验收方案.md) · [API 速查](../doc/API.md) · [接口源码](../src/lib.rs)
 
 ## 1　先确定模型合约
 
