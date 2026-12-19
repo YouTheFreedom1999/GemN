@@ -14,6 +14,8 @@
 | 按事件处理 | `Model::on_event` | 同一时间、轮次、目标的消息一次交付 |
 | 内部推进或超时 | `active`、`keep_active`、`after_cycles`、`at` | 续跑只请求下一沿，定时器追加带载荷的事件 |
 
+**分段控制**　`sim.start(options)?` 返回 `Session<M>`，`run_until(t)?` 执行到 t 之前，`step()?` 走一拍，`resize(n)?` 调整工作线程，`resume()?` 跑至结束并返回 `Report<M>`。见 [完整控制 API](session.md)。
+
 **时间单位**　`Tick = u64` 是全局整数时间。周期为 P 的模块在 0、P、2P… 采样。到达时刻 t 对应的采样沿为 `ceil(t / P) × P`。例如 P 为 4，到达时刻 9、11 的两包同在 12 采样。各包的 `Event.at` 保留 9、11，回调中的 `ctx.now()` 是 12。
 
 **编号与载荷**　`NodeId = usize` 按实例注册顺序分配，`Port = u16`。同一 `Simulation<M>` 的消息共用载荷类型 M，多种消息可用枚举区分。运行需要 `M: Send`，不要求 `Clone`。回调拿到借用的事件切片，若要保留收到的数据，需自行复制、克隆或保存可复用的句柄。
@@ -163,6 +165,17 @@ fn main() -> Result<(), Error> {
 | `report.events`、`trace`、`last_tick` | 交付事件数、按稳定键排序的 `Vec<Event<M>>`、最后一次时序或事件回调时刻。关闭轨迹时向量为空。无回调时末时刻为 0 |
 | `report.windows`、`outer_windows`、`cross_events` | 各组内窗口总数、全局外窗口数、所有跨域消息数。跨域包含同一线程负责的不同域 |
 | `report.stats[线程号]` | `WorkerStats` 的 `events` 计事件，`batches` 计两种回调总次数，`ticks` 仅计时钟回调，`last_tick` 计最后回调时刻。`active` 和 `waiting` 是主机执行与等待耗时，类型为 `Duration` |
+
+### 调试与外部输入
+
+| 功能 | API | 约束 |
+|---|---|---|
+| 字段检查 | `s.inspect(id)?`、`s.modify(id, name, value)?`、`s.edits()` | 默认只读。手写 `Model::inspect/debug_write` 或在 `trace` 下用 `GemModel` 和 `schema!` |
+| 采集与查询 | `s.set_trace(cfg)?`、`set_traces`、`trace_snapshot`、`close_trace`、`report.recording.query(&filter)?` | [trace](trace.md) 功能。与 `Options.trace` 独立。启用时 `Event` 多一个诊断字段 `transaction`，手工构造事件时要补上 |
+| 状态或事件断点 | `Trigger::when`、`Trigger::on`、`s.run_until_hit(end, &rule)?`、`run_triggered` | [示例](DEBUG.md)。`Hit.tick` 表示条件成立的拍，`Hit.paused_at` 是恢复起点 |
+| 控制接口 | `rpc::request`、`rpc::serve` | [rpc](adapter.md) 功能，权限由宿主指定。`ReadOnly` 仅查询，`Control` 可运行和调整记录，`Editable` 额外允许已授权的字段写入 |
+| 快照 | `checkpoint::Catalog`、`Checkpoints::save`、`replay` | [保留策略](checkpoint.md) 默认可用，进程快照需 Linux 独立程序和 `fork` 功能 |
+| 外部输入 | `External::register`、`advance`、`records` | [时间契约](external.md) 只对通过该适配器的推进生效 |
 
 ## 6　可选标准组件
 

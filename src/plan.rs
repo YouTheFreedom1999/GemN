@@ -23,7 +23,7 @@ pub enum Partition {
     Depth(usize),
 }
 
-/// Placement runs only at startup. Changing a mapping never changes node IDs.
+/// Placement is fixed between pauses. Changing a mapping never changes node IDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mapper {
     RoundRobin,
@@ -117,7 +117,7 @@ pub struct Plan {
     pub names: Vec<String>,
     /// Domain of each node in registration order.
     pub domains: Vec<usize>,
-    /// Worker of each domain. A domain never migrates during a run.
+    /// Worker of each domain. A session can migrate whole domains at a pause.
     pub assignment: Vec<usize>,
     pub workers: usize,
     /// None when no message can cross a domain boundary.
@@ -295,28 +295,18 @@ impl Plan {
         let mut groups = Classes::new(count);
         let mut chips = BTreeMap::new();
         let mut edges = Vec::new();
-        let mut work = vec![0u128; count];
-        let mut affinity = vec![Vec::new(); count];
         for (node, &src) in nodes.iter().zip(&domains) {
             groups.join(*chips.entry(node.placement.chip).or_insert(src), src);
-            work[src] += u128::from(*opts.profile.work.get(&node.name).unwrap_or(&1));
-            for (&out, r) in &node.outputs {
+            for r in node.outputs.values() {
                 let dst = domains[r.dst];
-                if src == dst {
-                    continue;
+                if src != dst {
+                    edges.push((src, dst, r.minimum()));
                 }
-                edges.push((src, dst, r.minimum()));
-                let traffic = opts
-                    .profile
-                    .traffic
-                    .get(&(node.name.clone(), out))
-                    .copied()
-                    .unwrap_or(1);
-                affinity[src].push((dst, traffic));
-                affinity[dst].push((src, traffic));
             }
         }
-        let assignment = opts.mapper.assign(workers, &work, &affinity)?;
+        let assignment =
+            opts.mapper
+                .assign_nodes(workers, count, nodes.iter(), &domains, &opts.profile)?;
         Ok(Self {
             names: nodes.iter().map(|n| n.name.clone()).collect(),
             domains,
@@ -331,13 +321,16 @@ impl Plan {
 }
 
 impl Mapper {
-    fn assign(
+    // Reuse the original profile on resize. The lookup is by stable node ID,
+    // regardless of the worker currently holding each domain.
+    pub(crate) fn assign_nodes<'a, M: 'a>(
         &self,
         workers: usize,
-        work: &[u128],
-        affinity: &[Vec<(usize, u64)>],
+        count: usize,
+        nodes: impl Iterator<Item = &'a Node<M>>,
+        domains: &[usize],
+        profile: &Profile,
     ) -> Result<Vec<usize>, Error> {
-        let count = work.len();
         match self {
             Self::RoundRobin => return Ok((0..count).map(|d| d % workers).collect()),
             Self::Manual(ids) => {
@@ -348,7 +341,27 @@ impl Mapper {
                 }
                 return Ok(ids.clone());
             }
+            Self::Balanced if workers == 1 => return Ok(vec![0; count]),
             Self::Balanced => {}
+        }
+
+        let mut work = vec![0u128; count];
+        let mut affinity = vec![Vec::new(); count];
+        for (node, &src) in nodes.zip(domains) {
+            work[src] += u128::from(*profile.work.get(&node.name).unwrap_or(&1));
+            for (&out, r) in &node.outputs {
+                let dst = domains[r.dst];
+                if src == dst {
+                    continue;
+                }
+                let traffic = profile
+                    .traffic
+                    .get(&(node.name.clone(), out))
+                    .copied()
+                    .unwrap_or(1);
+                affinity[src].push((dst, traffic));
+                affinity[dst].push((src, traffic));
+            }
         }
 
         // Largest work first. Prefer links to a worker that fits the target

@@ -281,6 +281,37 @@ fn randomized_credit_loops_match_analytical_schedule_and_single_domain() {
 }
 
 #[test]
+fn migrating_credit_loops_keep_every_batch_across_the_idle_gap() -> Result<(), Error> {
+    // One seed with a slow credit return, one with a one-tick return path.
+    for seed in [1, 2] {
+        let base = baseline(seed, 32);
+        for (transport, sync) in MODES {
+            let mut opts = options(transport, sync, 3, mixed());
+            opts.trace = true;
+            let mut session = network(seed, 32, false)?.start(opts)?;
+            session.run_until(3)?;
+            session.remap(1, Mapper::Balanced)?;
+            session.run_until(19)?;
+            session.resize(4)?;
+            session.run_until(1 << 47)?;
+            session.resize(1)?;
+            session.run_for(33)?;
+            session.remap(2, Mapper::RoundRobin)?;
+            let report = session.resume()?;
+            let case = format!("seed={seed}, {transport:?}, {sync:?}");
+            assert_eq!(report.last_tick, base.last_tick, "{case}");
+            assert_eq!(report.trace.len(), base.trace.len(), "{case}");
+            for (i, (a, b)) in report.trace.iter().zip(&base.trace).enumerate() {
+                assert_eq!(a, b, "{case}, event={i}");
+            }
+            let ticks: u64 = report.stats.iter().map(|s| s.ticks).sum();
+            assert_eq!(ticks, base.stats[0].ticks, "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn sustained_backpressure_and_long_idle_gap_drain_every_queue() {
     let base = baseline(71, 1024);
     check(

@@ -23,6 +23,8 @@ pub struct WorkerStats {
 #[derive(Debug)]
 pub struct Report<M> {
     pub plan: Plan,
+    #[cfg(feature = "trace")]
+    pub recording: crate::trace::TraceOutput,
     pub trace: Vec<Event<M>>,
     pub events: u64,
     pub last_tick: Tick,
@@ -69,15 +71,18 @@ struct Domain<M> {
     active: BTreeMap<Tick, Edge>,
     gates: Vec<crate::clock::Gate>,
 }
-struct Worker<M> {
+pub(crate) struct Worker<M> {
     domains: BTreeMap<usize, Domain<M>>,
     stats: WorkerStats,
     trace: Vec<Event<M>>,
+    #[cfg(feature = "trace")]
+    pub(crate) recorder: Vec<crate::trace::Recorder>,
 }
 struct Control<'a> {
     opts: &'a Options,
     plan: &'a Plan,
-    bootstrap: Vec<usize>,
+    bootstrap: Vec<(usize, Tick)>,
+    end: u128,
     remaining: AtomicU64,
     cancelled: AtomicBool,
 }
@@ -116,6 +121,8 @@ struct Execution<'a, 'b, M> {
     ctl: &'a Control<'b>,
     stats: &'a mut WorkerStats,
     trace: &'a mut Vec<Event<M>>,
+    #[cfg(feature = "trace")]
+    recorder: &'a mut Vec<crate::trace::Recorder>,
     outgoing: &'a mut Vec<Event<M>>,
     domain: usize,
     end: u128,
@@ -168,6 +175,20 @@ impl<M> Domain<M> {
         let mut wake = Vec::new();
         let mut ctx = Context {
             now,
+            #[cfg(feature = "trace")]
+            transaction: match batch.as_slice() {
+                [e] => Some(e.transaction.unwrap_or_else(|| e.into())),
+                _ => None,
+            },
+            #[cfg(feature = "trace")]
+            probe: crate::observe::Probe::begin(
+                node.observer.as_mut(),
+                exec.recorder,
+                id,
+                now,
+                &batch,
+                clock.is_some(),
+            )?,
             round,
             id,
             seq: &mut node.seq,
@@ -189,6 +210,7 @@ impl<M> Domain<M> {
             }
             e => e,
         })?;
+
         if exec.ctl.opts.trace {
             exec.trace.append(&mut batch);
         }
@@ -213,6 +235,8 @@ impl<M> Domain<M> {
 
     fn advance(&mut self, now: Tick, exec: &mut Execution<'_, '_, M>) -> Result<(), Error> {
         let mut samples: BTreeMap<NodeId, Vec<Event<M>>> = BTreeMap::new();
+        #[cfg(feature = "trace")]
+        let mut event_samples = Vec::new();
         // Drain all delta rounds before clocked sampling. Clocked outputs are
         // positive-delay links; same-edge dependencies use the wire graph.
         while let Some(Queued(due, e)) = self.queue.peek() {
@@ -241,6 +265,18 @@ impl<M> Domain<M> {
                     batch.push(self.queue.pop().unwrap().1)
                 }
                 self.invoke(exec, id, now, batch)?;
+                #[cfg(feature = "trace")]
+                if crate::observe::samples_state(&self.nodes[&id], exec.recorder, id, now) {
+                    event_samples.push(id);
+                }
+            }
+        }
+        #[cfg(feature = "trace")]
+        {
+            event_samples.sort_unstable();
+            event_samples.dedup();
+            for id in event_samples {
+                crate::observe::sample(self.nodes.get_mut(&id).unwrap(), exec.recorder, id, now)?;
             }
         }
         let edge = self.active.remove(&now).unwrap_or_default();
@@ -283,6 +319,8 @@ impl<M> Domain<M> {
         for id in active {
             let node = self.nodes.get_mut(&id).unwrap();
             node.model.commit();
+            #[cfg(feature = "trace")]
+            crate::observe::sample(node, exec.recorder, id, now)?;
             let repeat = node.model.active();
             if repeat || !node.setup.outputs.is_empty() {
                 let Some(next) = now.checked_add(node.setup.period.unwrap()) else {
@@ -311,6 +349,8 @@ impl<M> Worker<M> {
             domains: BTreeMap::new(),
             stats: WorkerStats::default(),
             trace: Vec::new(),
+            #[cfg(feature = "trace")]
+            recorder: Vec::new(),
         }
     }
     fn step(&mut self, ctl: &Control<'_>, job: Job<M>) -> Result<Step<M>, Error> {
@@ -343,6 +383,8 @@ impl<M> Worker<M> {
                 ctl,
                 stats: &mut self.stats,
                 trace: &mut self.trace,
+                #[cfg(feature = "trace")]
+                recorder: &mut self.recorder,
                 outgoing: &mut result.outgoing,
                 domain: id,
                 end: job.end,
@@ -390,14 +432,38 @@ fn verify_drain<M>(workers: &[Worker<M>], injected: u64) -> Result<u64, Error> {
     Ok(delivered)
 }
 
-pub(super) fn run<M: Send>(
+/// A simulation at a global, exclusive pause boundary. All workers have
+/// joined. Models, including non-Clone payloads, remain in their domains.
+#[doc = include_str!("../doc/session.md")]
+pub struct Session<M> {
+    plan: Plan,
+    opts: Options,
+    pub(crate) workers: Vec<Worker<M>>,
+    now: Tick,
+    injected: u64,
+    remaining: u64,
+    windows: u64,
+    outer_windows: u64,
+    cross_events: u64,
+    pub(crate) poisoned: bool,
+    pub(crate) debug: crate::debug::DebugState,
+    #[cfg(feature = "trace")]
+    pub(crate) recording: crate::observe::Recording,
+}
+
+pub(crate) fn start<M: Send>(sim: Simulation<M>, opts: Options) -> Result<Session<M>, Error> {
+    let gates = crate::clock::compile(&sim.nodes, &sim.wires)?;
+    let plan = Plan::build(&sim.nodes, &opts, &sim.wires)?;
+    prepare(sim, plan, opts, gates)
+}
+
+fn prepare<M: Send>(
     sim: Simulation<M>,
     plan: Plan,
     opts: Options,
     gates: Vec<crate::clock::Gate>,
-) -> Result<Report<M>, Error> {
+) -> Result<Session<M>, Error> {
     let mut workers: Vec<_> = (0..plan.workers).map(|_| Worker::new()).collect();
-    let mut bootstrap = BTreeSet::new();
     for (id, node) in sim.nodes.into_iter().enumerate() {
         let d = plan.domains[id];
         let domain = workers[plan.assignment[d]]
@@ -405,7 +471,6 @@ pub(super) fn run<M: Send>(
             .entry(d)
             .or_insert_with(Domain::new);
         if node.setup.start || !node.setup.outputs.is_empty() {
-            bootstrap.insert(d);
             let edge = domain.active.entry(0).or_default();
             if node.setup.start {
                 edge.ticks.push(id);
@@ -425,41 +490,310 @@ pub(super) fn run<M: Send>(
             .gates
             .push(gate);
     }
-    let ctl = Control {
-        plan: &plan,
-        opts: &opts,
-        bootstrap: bootstrap.into_iter().collect(),
-        remaining: AtomicU64::new(opts.max_events),
-        cancelled: AtomicBool::new(false),
-    };
     let injected = sim.initial.len() as u64;
-    let (windows, cross_events, outer_windows) =
-        exchange::execute(&ctl, &mut workers, sim.initial)?;
-    let events = verify_drain(&workers, injected)?;
-    let mut trace = Vec::new();
-    let mut stats = Vec::new();
-    for worker in workers {
-        for domain in worker.domains.values() {
-            for node in domain.nodes.values() {
-                catch_unwind(AssertUnwindSafe(|| node.model.finish()))
-                    .map_err(|_| Error::Worker(format!("{} finish panicked", node.name)))?
-                    .map_err(|e| Error::Model(format!("{} at finish: {e}", node.name)))?;
+    for event in sim.initial {
+        let d = plan.domains[event.dst];
+        workers[plan.assignment[d]]
+            .domains
+            .get_mut(&d)
+            .unwrap()
+            .enqueue(event)?;
+    }
+    Ok(Session {
+        plan,
+        remaining: opts.max_events,
+        opts,
+        workers,
+        now: 0,
+        injected,
+        windows: 0,
+        outer_windows: 0,
+        cross_events: 0,
+        poisoned: false,
+        debug: Default::default(),
+        #[cfg(feature = "trace")]
+        recording: Default::default(),
+    })
+}
+
+/// A cooperative stop request. Clone it into a controller thread.
+/// Only run_interruptible checks this flag, at fully drained boundaries.
+#[derive(Clone, Default)]
+pub struct PauseHandle(std::sync::Arc<AtomicBool>);
+impl PauseHandle {
+    pub fn pause(&self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+impl<M: Send> Session<M> {
+    /// First unprocessed tick. A freshly started session is at 0.
+    pub fn now(&self) -> Tick {
+        self.now
+    }
+
+    /// The current assignment, with stable node, domain and group IDs.
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    fn deadlines(&self) -> impl Iterator<Item = (usize, Tick)> {
+        self.workers
+            .iter()
+            .flat_map(|w| &w.domains)
+            .filter_map(|(&id, d)| Some((id, d.next()?)))
+    }
+
+    /// Earliest pending event, sampling edge or combinational refresh.
+    pub fn next_due(&self) -> Option<Tick> {
+        self.deadlines().map(|(_, t)| t).min()
+    }
+
+    /// No scheduled work. The session can still receive new inputs.
+    pub fn is_idle(&self) -> bool {
+        self.next_due().is_none()
+    }
+
+    pub(crate) fn node(&self, id: NodeId) -> Option<&Node<M>> {
+        let d = *self.plan.domains.get(id)?;
+        self.workers[self.plan.assignment[d]].domains[&d]
+            .nodes
+            .get(&id)
+    }
+
+    fn domain_mut(&mut self, id: NodeId) -> Option<&mut Domain<M>> {
+        let d = *self.plan.domains.get(id)?;
+        self.workers[self.plan.assignment[d]].domains.get_mut(&d)
+    }
+
+    pub(crate) fn node_mut(&mut self, id: NodeId) -> Option<&mut Node<M>> {
+        self.domain_mut(id)?.nodes.get_mut(&id)
+    }
+
+    pub(crate) fn wake_after_write(&mut self, id: NodeId) -> Result<(), Error> {
+        self.check_ready()?;
+        let now = self.now;
+        let domain = self
+            .domain_mut(id)
+            .ok_or_else(|| Error::Invalid(format!("unknown model {id}")))?;
+        if let Some(period) = domain.nodes[&id].setup.period {
+            let when = crate::clock::edge(now, period)?;
+            let e = domain.active.entry(when).or_default();
+            e.ticks.push(id);
+            e.refresh.push(id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_ready(&self) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Worker(
+                "cannot resume after an execution failure".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Inject while paused. The timestamp must not precede the boundary.
+    pub fn inject(
+        &mut self,
+        dst: NodeId,
+        input: crate::Port,
+        at: Tick,
+        payload: M,
+    ) -> Result<(), Error> {
+        self.check_ready()?;
+        if at < self.now {
+            return Err(Error::Invalid(format!(
+                "input at {at} before pause at {}",
+                self.now
+            )));
+        }
+        let seq = self.injected;
+        let next = seq.checked_add(1).ok_or(Error::Overflow)?;
+        self.domain_mut(dst)
+            .ok_or_else(|| Error::Invalid(format!("unknown input node {dst}")))?
+            .enqueue(Event {
+                at,
+                round: 0,
+                dst,
+                input,
+                src: None,
+                out: 0,
+                seq,
+                payload,
+                #[cfg(feature = "trace")]
+                transaction: None,
+            })?;
+        self.injected = next;
+        Ok(())
+    }
+
+    fn advance(&mut self, end: u128) -> Result<(), Error> {
+        self.check_ready()?;
+        let bootstrap = self
+            .deadlines()
+            .filter(|&(_, due)| u128::from(due) < end)
+            .collect::<Vec<_>>();
+        if bootstrap.is_empty() {
+            return Ok(());
+        }
+        let ctl = Control {
+            plan: &self.plan,
+            opts: &self.opts,
+            bootstrap,
+            end,
+            remaining: AtomicU64::new(self.remaining),
+            cancelled: AtomicBool::new(false),
+        };
+        // A failing callback may already have changed private model state.
+        // Only a successfully joined and drained cut is restartable.
+        self.poisoned = true;
+        let (windows, crossed, outer) = exchange::execute(&ctl, &mut self.workers)?;
+        self.windows += windows;
+        self.outer_windows += outer;
+        self.cross_events += crossed;
+        self.remaining = ctl.remaining.into_inner();
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// Advance through all work with execution tick strictly less than `exclusive`.
+    /// A failed callback permanently stops the session. Invalid bounds do not.
+    pub fn run_until(&mut self, exclusive: Tick) -> Result<(), Error> {
+        if exclusive < self.now {
+            return Err(Error::Invalid(format!(
+                "cannot rewind from {} to {exclusive}",
+                self.now
+            )));
+        }
+        self.advance(u128::from(exclusive))?;
+        self.now = exclusive;
+        Ok(())
+    }
+
+    /// Run to an exclusive boundary or a cooperative pause, whichever comes first.
+    /// Returns true if paused early. A request is consumed once. Empty gaps can
+    /// be skipped without polling, but no callback is ever interrupted.
+    pub fn run_interruptible(
+        &mut self,
+        end: Tick,
+        quantum: Tick,
+        handle: &PauseHandle,
+    ) -> Result<bool, Error> {
+        self.check_ready()?;
+        if quantum == 0 || end < self.now {
+            return Err(Error::Invalid(
+                "invalid polling interval or end tick".into(),
+            ));
+        }
+        while self.now < end {
+            if handle.0.swap(false, Relaxed) {
+                return Ok(true);
+            }
+            let start = self.next_due().unwrap_or(end);
+            self.run_until(end.min(start.saturating_add(quantum)))?;
+        }
+        Ok(false)
+    }
+
+    /// Like [Self::run_until]. Pausing does not invoke model finish hooks.
+    pub fn pause_at(&mut self, exclusive: Tick) -> Result<(), Error> {
+        self.run_until(exclusive)
+    }
+
+    /// Advance by a duration expressed in global ticks, including idle time.
+    pub fn run_for(&mut self, delta: Tick) -> Result<(), Error> {
+        self.run_until(self.now.checked_add(delta).ok_or(Error::Overflow)?)
+    }
+
+    /// Complete exactly one global tick, including all zero-delay rounds.
+    pub fn step(&mut self) -> Result<(), Error> {
+        self.run_for(1)
+    }
+
+    /// Reassign complete domains using the configured mapper and profile.
+    /// Manual maps must remain valid. Use [Self::remap] to replace one.
+    pub fn resize(&mut self, workers: usize) -> Result<(), Error> {
+        self.remap(workers, self.opts.mapper.clone())
+    }
+
+    /// Change the worker count and mapper together without changing topology.
+    pub fn remap(&mut self, workers: usize, mapper: crate::Mapper) -> Result<(), Error> {
+        self.check_ready()?;
+        if workers == 0 {
+            return Err(Error::Invalid("workers must be positive".into()));
+        }
+        let n = self.plan.assignment.len();
+        let count = workers.min(n.max(1));
+        let assignment = mapper.assign_nodes(
+            count,
+            n,
+            (0..self.plan.names.len()).map(|id| self.node(id).unwrap()),
+            &self.plan.domains,
+            &self.opts.profile,
+        )?;
+        #[cfg(feature = "trace")]
+        self.prepare_shards(count)?;
+        // All fallible validation precedes changes in domain ownership.
+        let mut next: Vec<_> = (0..count).map(|_| Worker::new()).collect();
+        for (i, worker) in self.workers.drain(..).enumerate() {
+            let dst = &mut next[i % count];
+            dst.stats.events += worker.stats.events;
+            dst.stats.batches += worker.stats.batches;
+            dst.stats.ticks += worker.stats.ticks;
+            dst.stats.last_tick = dst.stats.last_tick.max(worker.stats.last_tick);
+            dst.stats.active += worker.stats.active;
+            dst.stats.waiting += worker.stats.waiting;
+            dst.trace.extend(worker.trace);
+            for (id, domain) in worker.domains {
+                next[assignment[id]].domains.insert(id, domain);
             }
         }
-        trace.extend(worker.trace);
-        stats.push(worker.stats);
+        self.workers = next;
+        #[cfg(feature = "trace")]
+        self.restore_shards();
+        self.plan.assignment = assignment;
+        self.plan.workers = count;
+        self.opts.workers = workers;
+        self.opts.mapper = mapper;
+        Ok(())
     }
-    trace.sort_unstable_by_key(Event::key);
-    Ok(Report {
-        plan,
-        trace,
-        events,
-        last_tick: stats.iter().map(|s| s.last_tick).max().unwrap_or(0),
-        windows,
-        outer_windows,
-        cross_events,
-        stats,
-    })
+
+    /// Execute to exhaustion, verify event conservation, then call each finish hook once.
+    /// The returned plan is the final assignment. Retired worker statistics are
+    /// folded into surviving slots modulo the new worker count at every resize.
+    pub fn resume(mut self) -> Result<Report<M>, Error> {
+        self.advance(u128::from(Tick::MAX) + 1)?;
+        self.close_trace()?;
+        let events = verify_drain(&self.workers, self.injected)?;
+        let mut trace = Vec::new();
+        let mut stats = Vec::new();
+        for worker in self.workers {
+            for domain in worker.domains.values() {
+                for node in domain.nodes.values() {
+                    catch_unwind(AssertUnwindSafe(|| node.model.finish()))
+                        .map_err(|_| Error::Worker(format!("{} finish panicked", node.name)))?
+                        .map_err(|e| Error::Model(format!("{} at finish: {e}", node.name)))?;
+                }
+            }
+            trace.extend(worker.trace);
+            stats.push(worker.stats);
+        }
+        trace.sort_unstable_by_key(Event::key);
+        Ok(Report {
+            #[cfg(feature = "trace")]
+            recording: self.recording.output,
+            plan: self.plan,
+            trace,
+            events,
+            last_tick: stats.iter().map(|s| s.last_tick).max().unwrap_or(0),
+            windows: self.windows,
+            outer_windows: self.outer_windows,
+            cross_events: self.cross_events,
+            stats,
+        })
+    }
 }
 
 #[cfg(test)]

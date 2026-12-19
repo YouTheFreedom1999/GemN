@@ -1,0 +1,6 @@
+[package]
+name = "gemn-fork"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Linux-only fork boundary for GemN's isolated checkpoint runner"

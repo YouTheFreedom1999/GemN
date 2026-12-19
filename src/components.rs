@@ -300,3 +300,23 @@ impl Timer {
         false
     }
 }
+
+// Component views are read-only to keep the queue, credit and arbitration
+// invariants inside their owners. Do not require Debug/Clone on payloads.
+macro_rules! component_view {
+    ($name:ident $(<$t:ident>)?, $this:ident, $( $field:literal => $value:expr ),+ $(,)?) => {
+        impl $(<$t>)? crate::debug::Inspect for $name $(<$t>)? {
+            fn visit(&self,name:&str, out:&mut dyn FnMut(&str,u64,bool)){
+                let $this=self;
+                $(out(&format!("{}.{}",name,$field),$value as u64,false);)+
+            }
+        }
+    };
+}
+component_view!(Fifo<T>,q,"depth"=>q.len(),"capacity"=>q.depth,"full"=>q.is_full());
+component_view!(Credit,c,"balance"=>c.balance(),"capacity"=>c.capacity);
+component_view!(ReadyValid<T>,x,"valid"=>x.valid());
+component_view!(Pipeline<T>,p,"count"=>p.count,"capacity"=>p.stages.len());
+component_view!(Sram<T>,s,"words"=>s.cells.len(),"valid"=>s.output.is_some());
+component_view!(Arbiter,a,"first"=>a.first);
+component_view!(Timer,t,"armed"=>t.0.is_some(),"deadline"=>t.0.unwrap_or_default());

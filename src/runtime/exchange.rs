@@ -1,5 +1,5 @@
-//! Conservative scheduling. The coordinator knows every next deadline, but in
-//! direct mode it never touches a message produced by a model.
+//! Conservative scheduling. During execution Direct sends never need a
+//! coordinator copy. At a pause all traffic is folded back into owned domains.
 use super::{Control, Error, Event, Job, Plan, Tick, Worker, earlier};
 use std::{
     cell::RefCell,
@@ -87,7 +87,7 @@ impl<M> Endpoint<M> {
         }
         endpoints
     }
-    fn receive(&mut self, job: &mut Job<M>) {
+    fn collect(&mut self) {
         for receiver in &mut self.rx {
             std::mem::swap(&mut *receiver.write.lock().unwrap(), &mut receiver.read);
             for mut batch in receiver.read.drain(..) {
@@ -97,7 +97,6 @@ impl<M> Endpoint<M> {
                     .append(&mut batch.messages);
             }
         }
-        import(&mut self.pending, job);
     }
 
     fn run(
@@ -118,7 +117,8 @@ impl<M> Endpoint<M> {
             notifications: BTreeMap::new(),
             outbox: Vec::new(),
         };
-        self.receive(&mut task.job);
+        self.collect();
+        import(&mut self.pending, &mut task.job);
         loop {
             let step = worker.checked_step(ctl, task.job)?;
             reply.local = step.next;
@@ -293,8 +293,9 @@ impl Schedule {
         } else {
             outer_width = plan.window;
         }
-        for &domain in &ctl.bootstrap {
-            groups[if nested { plan.groups[domain] } else { 0 }].next = Some(0);
+        for &(domain, due) in &ctl.bootstrap {
+            let group = if nested { plan.groups[domain] } else { 0 };
+            earlier(&mut groups[group].next, due);
         }
         Self {
             nested,
@@ -309,7 +310,7 @@ impl Schedule {
 // quiescent up to the same exclusive deadline, including any in-flight sends.
 fn drive<M>(
     ctl: &Control<'_>,
-    initial: Vec<Event<M>>,
+    pending: &mut [Pending<M>],
     mut submit: impl FnMut(usize, Task<M>) -> Result<(), Error>,
     mut receive: impl FnMut() -> Result<Reply<M>, Error>,
 ) -> Result<(u64, u64, u64), Error> {
@@ -319,19 +320,13 @@ fn drive<M>(
         mut groups,
         outer_width,
     } = Schedule::new(ctl);
-    let mut pending: Vec<Pending<M>> = (0..plan.workers).map(|_| BTreeMap::new()).collect();
-    for e in initial {
-        let domain = plan.domains[e.dst];
-        let group = if nested { plan.groups[domain] } else { 0 };
-        earlier(&mut groups[group].next, e.at);
-        pending[plan.assignment[domain]]
-            .entry((group, 0))
-            .or_default()
-            .push(e);
-    }
     let (mut windows, mut crossed, mut outer_windows) = (0, 0, 0);
     while let Some(at) = groups.iter().filter_map(|g| g.next).min() {
-        let outer = limit(at, outer_width);
+        if u128::from(at) >= ctl.end {
+            break;
+        }
+        // Truncate both levels, even when the natural horizon is unbounded.
+        let outer = limit(at, outer_width).min(ctl.end);
         outer_windows += 1;
         let mut dispatch: VecDeque<_> = (0..groups.len()).collect();
         let mut busy = 0;
@@ -414,73 +409,93 @@ fn drive<M>(
 pub(super) fn execute<M: Send>(
     ctl: &Control<'_>,
     workers: &mut [Worker<M>],
-    initial: Vec<Event<M>>,
 ) -> Result<(u64, u64, u64), Error> {
+    let mut pending: Vec<Pending<M>> = (0..workers.len()).map(|_| BTreeMap::new()).collect();
     let mut endpoints = Endpoint::network(ctl.plan, ctl.opts.transport);
-    if workers.len() == 1 {
+    let counts = if workers.len() == 1 {
         let replies = RefCell::new(VecDeque::new());
-        return drive(
+        drive(
             ctl,
-            initial,
+            &mut pending,
             |_, task| {
                 let reply = endpoints[0].run(0, &mut workers[0], ctl, task)?;
                 replies.borrow_mut().push_back(reply);
                 Ok(())
             },
             || Ok(replies.borrow_mut().pop_front().unwrap()),
-        );
-    }
-    thread::scope(|scope| {
-        let (reply, results) = mpsc::channel();
-        let mut commands = Vec::new();
-        for (id, (worker, mut peer)) in workers.iter_mut().zip(endpoints).enumerate() {
-            let (send, recv) = mpsc::channel();
-            commands.push(send);
-            let reply = reply.clone();
-            thread::Builder::new()
-                .name(format!("gemn-{id}"))
-                .spawn_scoped(scope, move || {
-                    loop {
-                        let wait = Instant::now();
-                        let Ok(task) = recv.recv() else { break };
-                        worker.stats.waiting += wait.elapsed();
-                        let result =
-                            catch_unwind(AssertUnwindSafe(|| peer.run(id, worker, ctl, task)))
-                                .unwrap_or_else(|_| {
-                                    Err(Error::Worker(format!("exchange worker {id} panicked")))
-                                });
-                        let stop = result.is_err();
-                        if reply.send(result).is_err() {
-                            break;
+        )?
+    } else {
+        thread::scope(|scope| {
+            let (reply, results) = mpsc::channel();
+            let mut commands = Vec::new();
+            for (id, (worker, peer)) in workers.iter_mut().zip(endpoints.iter_mut()).enumerate() {
+                let (send, recv) = mpsc::channel();
+                commands.push(send);
+                let reply = reply.clone();
+                thread::Builder::new()
+                    .name(format!("gemn-{id}"))
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let wait = Instant::now();
+                            let Ok(task) = recv.recv() else { break };
+                            worker.stats.waiting += wait.elapsed();
+                            let result =
+                                catch_unwind(AssertUnwindSafe(|| peer.run(id, worker, ctl, task)))
+                                    .unwrap_or_else(|_| {
+                                        Err(Error::Worker(format!("exchange worker {id} panicked")))
+                                    });
+                            let stop = result.is_err();
+                            if reply.send(result).is_err() {
+                                break;
+                            }
+                            if stop {
+                                // Keep the channel open until the coordinator has
+                                // read the original error. Otherwise a concurrent
+                                // submit for another group can obscure the cause.
+                                while recv.recv().is_ok() {}
+                                break;
+                            }
                         }
-                        if stop {
-                            // Keep the channel open until the coordinator has
-                            // read the original error. Otherwise a concurrent
-                            // submit for another group can obscure the cause.
-                            while recv.recv().is_ok() {}
-                            break;
-                        }
-                    }
-                })
-                .map_err(|err| Error::Worker(err.to_string()))?;
+                    })
+                    .map_err(|err| Error::Worker(err.to_string()))?;
+            }
+            drop(reply);
+            let result = drive(
+                ctl,
+                &mut pending,
+                |id, task| {
+                    commands[id]
+                        .send(task)
+                        .map_err(|_| Error::Worker(format!("worker {id} stopped")))
+                },
+                || {
+                    results
+                        .recv()
+                        .map_err(|_| Error::Worker("missing worker reply".into()))?
+                },
+            );
+            if result.is_err() {
+                ctl.cancelled.store(true, Relaxed);
+            }
+            drop(commands);
+            result
+        })?
+    };
+    // All producers have returned and their scoped threads have exited.
+    // An idle target may still own a batch in a receiver, its local pending
+    // map, or Central's pending map. Every release boundary is <= ctl.end.
+    // Requeueing each message once makes the next run independent of worker IDs.
+    if ctl.end <= u128::from(Tick::MAX) {
+        for ((worker, mut endpoint), central) in workers.iter_mut().zip(endpoints).zip(pending) {
+            endpoint.collect();
+            for ((_, release), messages) in endpoint.pending.into_iter().chain(central) {
+                debug_assert!(release <= ctl.end);
+                for event in messages {
+                    let id = ctl.plan.domains[event.dst];
+                    worker.domains.get_mut(&id).unwrap().enqueue(event)?;
+                }
+            }
         }
-        drop(reply);
-        let result = drive(
-            ctl,
-            initial,
-            |id, task| {
-                commands[id]
-                    .send(task)
-                    .map_err(|_| Error::Worker(format!("worker {id} stopped")))
-            },
-            || {
-                results
-                    .recv()
-                    .map_err(|_| Error::Worker("missing worker reply".into()))?
-            },
-        );
-        ctl.cancelled.store(true, Relaxed);
-        drop(commands);
-        result
-    })
+    }
+    Ok(counts)
 }

@@ -60,6 +60,10 @@ impl Route {
 /// Borrowed only for a single callback. A zero-delay event is never recursive.
 pub struct Context<'a, M> {
     pub(super) now: Tick,
+    #[cfg(feature = "trace")]
+    pub(crate) transaction: Option<crate::trace::EventId>,
+    #[cfg(feature = "trace")]
+    pub(crate) probe: Option<crate::observe::Probe<'a>>,
     pub(super) round: u32,
     pub(super) id: NodeId,
     pub(super) seq: &'a mut u64,
@@ -142,6 +146,10 @@ impl<M> Context<'_, M> {
             return Err(Error::Invalid("send_bytes needs at least one byte".into()));
         }
         if route.free_at > self.now {
+            #[cfg(feature = "trace")]
+            if let Some(p) = &mut self.probe {
+                p.busy(out, route.free_at)?;
+            }
             return Ok(Err(payload));
         }
         // Validate *all* deadlines before committing bandwidth. A caller can
@@ -153,7 +161,7 @@ impl<M> Context<'_, M> {
             None
         };
         let (dst, input) = (route.dst, route.input);
-        self.schedule(at, dst, input, out, payload)?;
+        self.schedule(at, dst, input, out, payload, false)?;
         self.outputs.get_mut(&out).unwrap().free_at = end;
         if let Some(t) = wake {
             self.wake.push(t);
@@ -170,12 +178,12 @@ impl<M> Context<'_, M> {
     }
     /// Absolute simulation timestamp on input zero.
     pub fn at(&mut self, at: Tick, payload: M) -> Result<(), Error> {
-        self.schedule(at, self.id, 0, 0, payload)
+        self.schedule(at, self.id, 0, 0, payload, true)
     }
     /// Schedule an event on this node's input without consuming link bandwidth.
     pub fn after(&mut self, delay: Tick, input: Port, payload: M) -> Result<(), Error> {
         let at = self.now.checked_add(delay).ok_or(Error::Overflow)?;
-        self.schedule(at, self.id, input, input, payload)
+        self.schedule(at, self.id, input, input, payload, true)
     }
 
     fn schedule(
@@ -185,6 +193,7 @@ impl<M> Context<'_, M> {
         input: Port,
         out: Port,
         payload: M,
+        _timer: bool,
     ) -> Result<(), Error> {
         if at < self.now || (at == self.now && self.setup.period.is_some()) {
             return Err(Error::Invalid(format!(
@@ -204,8 +213,8 @@ impl<M> Context<'_, M> {
             0
         };
         let seq = *self.seq;
-        *self.seq = seq.checked_add(1).ok_or(Error::Overflow)?;
-        self.pending.push(Event {
+        let next = seq.checked_add(1).ok_or(Error::Overflow)?;
+        let event = Event {
             at,
             round,
             src: Some(self.id),
@@ -214,7 +223,18 @@ impl<M> Context<'_, M> {
             out,
             seq,
             payload,
-        });
+            #[cfg(feature = "trace")]
+            transaction: self.transaction.or(Some(crate::trace::EventId {
+                src: Some(self.id),
+                seq,
+            })),
+        };
+        #[cfg(feature = "trace")]
+        if let Some(p) = &mut self.probe {
+            p.sent(&event, _timer)?;
+        }
+        *self.seq = next;
+        self.pending.push(event);
         Ok(())
     }
 }

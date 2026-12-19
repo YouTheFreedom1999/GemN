@@ -7,9 +7,15 @@ publish = false
 
 [features]
 default = []
+rpc = ["dep:serde_json"]
+trace = ["dep:gemn-derive"]
+fork = ["dep:gemn-fork"]
 config = ["dep:serde", "dep:toml"]
 
 [dependencies]
+serde_json = { version = "1", optional = true }
+gemn-derive = { path = "gemn-derive", optional = true }
+gemn-fork = { path = "gemn-fork", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 toml = { version = "0.9", optional = true }
 
@@ -48,4 +54,15 @@ test = true
 
 [[example]]
 name = "forwarder"
+test = true
+
+[[test]]
+name = "checkpoint_runner"
+path = "gemn-fork/tests_runner.rs"
+harness = false
+required-features = ["fork"]
+
+[[example]]
+name = "control"
+required-features = ["rpc", "trace"]
 test = true

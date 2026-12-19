@@ -16,11 +16,11 @@ struct Packet {
     left: usize,
 }
 
-struct Core {
+struct Core<const STREAMS: usize> {
     index: usize,
-    received: [bool; 2],
+    received: [bool; STREAMS],
 }
-impl Model<Packet> for Core {
+impl<const STREAMS: usize> Model<Packet> for Core<STREAMS> {
     fn on_event(
         &mut self,
         ctx: &mut Context<Packet>,
@@ -42,7 +42,7 @@ impl Model<Packet> for Core {
                     },
                 )?;
             } else {
-                let expected = (origin + HOPS[stream]) % N;
+                let expected = (origin + HOPS[stream % HOPS.len()]) % N;
                 if expected != self.index || left != 0 || self.received[stream] {
                     return Err(Error::Model("wrong destination or duplicate".into()));
                 }
@@ -52,7 +52,7 @@ impl Model<Packet> for Core {
         Ok(())
     }
     fn finish(&self) -> Result<(), Error> {
-        if self.received != [true, true] {
+        if self.received != [true; STREAMS] {
             return Err(Error::Model("missing packet".into()));
         }
         Ok(())
@@ -107,7 +107,7 @@ impl Model<Packet> for Router {
     }
 }
 
-fn network() -> Result<Simulation<Packet>, Error> {
+fn network<const STREAMS: usize>() -> Result<Simulation<Packet>, Error> {
     let mut sim = Simulation::new();
     let mut pairs = Vec::new();
     for i in 0..N {
@@ -117,7 +117,7 @@ fn network() -> Result<Simulation<Packet>, Error> {
             place,
             Core {
                 index: i,
-                received: [false; 2],
+                received: [false; STREAMS],
             },
         );
         let router = sim.add(
@@ -139,11 +139,15 @@ fn network() -> Result<Simulation<Packet>, Error> {
             6
         };
         sim.connect(router, 1, pairs[next].1, 1, Link::limited(latency, 8))?;
-        for (stream, left) in HOPS.into_iter().enumerate() {
+        // Repeat the same two flows every 128 ticks for the optional trace benchmark.
+        for stream in 0..STREAMS {
+            let wave = stream / HOPS.len();
+            let flow = stream % HOPS.len();
+            let left = HOPS[flow];
             sim.inject(
                 core,
                 0,
-                ((i * 13 + stream * 7) % 11) as u64,
+                (128 * wave + (i * 13 + flow * 7) % 11) as u64,
                 Packet {
                     origin: i,
                     stream,
@@ -156,7 +160,7 @@ fn network() -> Result<Simulation<Packet>, Error> {
 }
 
 fn run(partition: Partition, workers: usize) -> Result<Report<Packet>, Error> {
-    let sim = network()?;
+    let sim = network::<2>()?;
     let start = Instant::now();
     let r = sim.run(Options {
         partition,
@@ -204,7 +208,13 @@ fn compare(counts: &[usize]) -> Result<(), Error> {
     }
     Ok(())
 }
+#[path = "scale/trace_cost.rs"]
+mod trace_cost;
+
 fn main() -> Result<(), Error> {
+    if std::env::args().nth(1).as_deref() == Some("--trace-cost") {
+        return trace_cost::measure();
+    }
     compare(&[1, 4, 8, 16, 32])?;
     println!("All 10 traces match the single-domain run.");
     Ok(())

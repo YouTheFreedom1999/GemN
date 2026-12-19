@@ -2,7 +2,7 @@
 
 用 Rust 编写按拍工作的硬件模拟器。模型负责寄存器、握手、队列和仲裁，内核按事件唤醒模块，支持同一套代码切换单线程、按 Chip 并行和按 Core 并行。
 
-[框架介绍](doc/INTRO.md) · [内核设计与取舍](doc/INTERNALS.md) · [API 速查](doc/API.md) · [AI 建模指南](docs/AI建模指南.md) · [TLA+ 建模规范](doc/TLA.md) · [架构设计](docs/架构设计.md) · [验证结果](docs/扩展验收.md)
+[框架介绍](doc/INTRO.md) · [内核设计与取舍](doc/INTERNALS.md) · [API 速查](doc/API.md) · [仿真调试与验收](doc/DEBUG.md) · [AI 建模指南](docs/AI建模指南.md) · [TLA+ 建模规范](doc/TLA.md) · [架构设计](docs/架构设计.md) · [验证结果](docs/扩展验收.md)
 
 ## 1　运行第一个例子
 
@@ -158,22 +158,43 @@ cargo run --locked --features config --example assembly -- run.toml
 | 轮询、多播原子授权、丢失反馈定位 | [双出口 Router](tests/router_flow.rs) |
 | 分层窗口、跨组交付、不同线程分配 | [并行运行](docs/并行运行.md) · [压力测试](tests/parallel_stress.rs) |
 | 用独立逐拍模型核对事件驱动结果 | [参考模型](tests/model_oracle.rs) · [TLA+ 实验](formal/README.md) |
+| 调整线程数、暂停时查状态或增补输入 | [Session](doc/session.md) · [外部输入](doc/external.md) |
+| 长时间运行中捕获短暂异常 | [Trace 导出](doc/trace.md) · [触发器](doc/DEBUG.md) · [Linux 检查点](doc/checkpoint.md) |
+| 让 AI 控制模拟器 | [控制示例](examples/control.rs) · [CLI 与 MCP](doc/adapter.md) |
 
 ## 7　调试与回归
 
-先核对单域手算时序，再比较多域单线程和并行模式的回调批次、轨迹、结束时间和最终状态。`trace: true` 记录全部消息，长跑时按需关闭。空输入时钟沿另查 `stats[].ticks`。用 `max_events` 限制全局预算，`max_rounds` 防止同拍零延迟循环。
+先核对单域手算时序，再比较多域单线程和并行模式的回调批次、轨迹、结束时间和最终状态。`Options.trace = true` 留下完整载荷，用于逐条对照。长跑可启用可选功能 `trace`，用 `TraceConfig::ring` 保留近期记录，或只把目标节点的交付分块写入文件。空输入时钟沿另查 `stats[].ticks`。用 `max_events` 限制全局预算，`max_rounds` 防止同拍零延迟循环。
+
+**试一次断点调试。** 在仓库根目录执行下面的命令。第一个模块在第 0、4 拍各处理一个包。先单步，再把两个域交给一个线程。第二个包触发断点，返回 `tick=4` 和 `now=5`，表示已执行完第 4 拍。最后查这一段历史。
 
 ```sh
+cargo build --locked --features trace,rpc --example control
+python3 scripts/gemn_control.py --cli -- target/debug/examples/control <<'EOF'
+trace_ring capacity=64
+step
+resize workers=1
+run_until_hit node=0 field=count value=2 end=8
+inspect node=0
+trace_query node=0 start=0 end=5
+EOF
+```
+
+全量回归在仓库根目录执行。Python 适配器测试使用上面构建的可执行文件。
+
+```sh
+cargo test --locked --all-targets
 cargo test --locked --all-features --all-targets
 cargo test --locked --all-features --doc
 cargo test --locked --release --all-features --all-targets
 GEMN_STRESS_SEEDS=256 cargo test --locked --release --all-features --test parallel_stress
 cargo run --locked --release --example scale
+python3 scripts/test_control.py -v
 ```
 
 用 `RUST_BACKTRACE=1 cargo test --test regression p06 -- --nocapture` 可查看故障注入的调用栈。要逐拍调试，运行 `cargo build --example clocked` 和 `rust-lldb target/debug/examples/clocked`，对 `clocked::Pipe.*tick` 下正则断点。
 
-当前支持单机静态拓扑和固定映射。真实跨时钟协议需由模型实现。合成流量的性能不能直接外推到真实芯片负载。
+当前支持单机静态拓扑。`sim.run(options)` 一次跑完。`sim.start(options)` 返回可暂停的 `Session`，可以在安全边界用 `resize` 或 `remap` 重新分配完整域。真实跨时钟协议需由模型实现。合成流量的性能不能直接外推到真实芯片负载。
 
 ## 8　后续 Feature
 
