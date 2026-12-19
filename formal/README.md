@@ -51,19 +51,26 @@
 
 Rust 的 `bounded_backpressure_matches_tla_oracle` 对相同的 54 组输入分别跑单域和按 Chip 划分的双线程，所有到达时刻和包顺序均与表格一致。两边独立执行，共用输入范围和预期公式。这个实验没有枚举真实宿主线程的全部交错。
 
+### 用 TLC 生成输入并校验 Rust 轨迹
+
+[replay.py](replay.py) 让 TLC 从 [Replay.tla](Replay.tla) 导出全部 54 组请求。每组分别在单域单线程、按 Chip 双域单线程和双域双线程执行，一共 162 次。Rust 检查实际域归属、线程数、跨域事件数和三份观察记录。三者相同后，将一份交回 TLC，按拍检查发送成功或忙、队首和深度、余额、最早可发时刻、数据交付和额度返还。
+
+实跑校验覆盖 1,566 个不同状态，未发现轨迹分歧。另将一份正确记录分别改成忙时误扣、末包交付缺失、返还 ID 错误，三次均触发预期不变量。输入生成和轨迹校验复用同一规格，状态数不重复累加。新模型的写法见 [TLA+ 建模规范](../doc/TLA.md)。
+
 ## 如何复查
 
-从上面的发布页取得 `tla2tools.jar`，准备 Java 21 和 Python 3，在项目根目录运行以下命令。工具独立于 Cargo 构建。
+从上面的发布页取得 `tla2tools.jar`，准备 Java 21、Python 3.9+ 和 Rust stable，在项目根目录运行以下命令。使用 GemN 本身无需安装 TLC。
 
 ```sh
 python3 formal/check.py /path/to/tla2tools.jar
-cargo run --example credit
+python3 formal/replay.py /path/to/tla2tools.jar
+cargo run --locked --example credit
 cargo test --locked --test components
 ```
 
-脚本要求两项正常配置通过、六个故障配置各自触发指定的检查。加 `--verbose` 可查看反例每一步。Java 未加入 PATH 时可设置 `JAVA` 为可执行文件的路径。
+`check.py` 要求两项正常配置通过、六个故障配置各自触发指定的检查。`replay.py` 自动调用 Cargo，完成反压示例的双向检查。两者加 `--verbose` 可查看反例每一步。Java 未加入 PATH 时可设置 `JAVA` 为可执行文件的路径。
 
-对照 [Rust 示例](../examples/credit.rs) 时，分别跑单线程和两域并行，按上表比对发送、接收、处理完成、额度生效四个时刻。第 17 拍先返还额度再扣减。看模型动作发生的仿真时间，不看工作线程打印顺序。脚本只检查 TLA+，两边共用这张手算表。
+对照 [Rust 示例](../examples/credit.rs) 时，分别跑单线程和两域并行，按上表比对发送、接收、处理完成、额度生效四个时刻。第 17 拍先返还额度再扣减。看模型动作发生的仿真时间，不看工作线程打印顺序。这个单槽示例与 TLA+ 共用手算表，自动轨迹校验目前只接入实验二。
 
 在 [Rust 接口](../src/lib.rs) 中，`Event.at` 对应消息的 `due`，`Model::on_event` 收到的一批输入对应 `Ready`。一次回调可能产生多个动作，比如收到额度后立即发送。因此检查动作顺序时，不能假定一条输入事件只对应表里一个动作。最后可用 `Model::finish` 复查包数和剩余额度。
 

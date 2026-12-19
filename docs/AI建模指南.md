@@ -127,7 +127,7 @@ GEMN_STRESS_SEEDS=256 cargo test --locked --release --all-features --test parall
 cargo run --locked --release --example scale
 ```
 
-**边界**　当前实现是单机、静态拓扑、固定线程映射和最多两级同步。跨时钟的消息按接收沿采样，实际跨时钟协议需要模型自行描述。TLA+ 只对两个有界规格做检查。
+**边界**　当前实现是单机、静态拓扑、固定线程映射和最多两级同步。跨时钟的消息按接收沿采样，实际跨时钟协议需要模型自行描述。TLA+ 目前覆盖两个有界规格，反压示例另有 Rust 轨迹校验。生成新规格时参考 [TLA+ 建模规范](../doc/TLA.md) 的映射表与任务模板。
 
 ## 7　可直接给 AI 的任务模板
 

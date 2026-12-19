@@ -2,7 +2,7 @@
 
 用 Rust 编写按拍工作的硬件模拟器。模型负责寄存器、握手、队列和仲裁，内核按事件唤醒模块，支持同一套代码切换单线程、按 Chip 并行和按 Core 并行。
 
-[框架介绍](doc/INTRO.md) · [内核设计与取舍](doc/INTERNALS.md) · [API 速查](doc/API.md) · [AI 建模指南](docs/AI建模指南.md) · [架构设计](docs/架构设计.md) · [验证结果](docs/扩展验收.md)
+[框架介绍](doc/INTRO.md) · [内核设计与取舍](doc/INTERNALS.md) · [API 速查](doc/API.md) · [AI 建模指南](docs/AI建模指南.md) · [TLA+ 建模规范](doc/TLA.md) · [架构设计](docs/架构设计.md) · [验证结果](docs/扩展验收.md)
 
 ## 1　运行第一个例子
 

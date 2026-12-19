@@ -1,3 +1,5 @@
+use std::sync::mpsc;
+
 use gemn::{
     Context, Error, Event, Link, Model, Options, Partition, Placement, Setup, Simulation, Tick,
     components::{Arbiter, Credit, Fifo, Pipeline, Policy, ReadyValid, Sram, Timer},
@@ -155,6 +157,7 @@ struct Source {
     queued: Fifo<u8>,
     credit: Credit,
     awaiting_retry: bool,
+    observations: mpsc::Sender<[u64; 7]>,
 }
 impl Model<u8> for Source {
     fn setup(&self, setup: &mut Setup) {
@@ -181,22 +184,38 @@ impl Model<u8> for Source {
             assert_eq!(self.credit.balance(), 1);
             self.awaiting_retry = false;
         }
+        let (mut accepted, mut busy) = (0, 0);
         if self.credit.available()
             && let Some(&id) = self.queued.front()
         {
             let ready = ctx.ready(0)?;
             match ctx.try_send_bytes(0, 8, id)? {
                 Ok(()) => {
+                    accepted = id;
                     assert!(ready);
                     assert_eq!(self.queued.pop(), Some(id));
                     self.credit.consume(1)?;
                 }
                 Err(retained) => {
+                    busy = retained;
                     assert!(!ready);
                     assert_eq!(self.queued.front(), Some(&retained));
                 }
             }
         }
+        // Observe the real result of each call, including empty retry ticks.
+        // Only the test harness reads this channel, after simulation finishes.
+        self.observations
+            .send([
+                ctx.now(),
+                u64::from(accepted),
+                u64::from(busy),
+                u64::from(self.queued.front().copied().unwrap_or(0)),
+                self.queued.len() as u64,
+                self.credit.balance() as u64,
+                ctx.ready_at(0)?,
+            ])
+            .unwrap();
         Ok(())
     }
     fn finish(&self) -> Result<(), Error> {
@@ -217,7 +236,15 @@ impl Model<u8> for Receiver {
     }
 }
 
-fn deliveries(requests: &[Tick], mode: Partition, workers: usize) -> Vec<(Tick, u8)> {
+#[derive(Debug, PartialEq, Eq)]
+struct Observation {
+    source: Vec<[u64; 7]>,
+    deliveries: Vec<[u64; 2]>,
+    refunds: Vec<[u64; 2]>,
+}
+
+fn observe(requests: &[Tick], mode: Partition, workers: usize) -> Observation {
+    let (observations, rows) = mpsc::channel();
     let mut sim = Simulation::new();
     let a = sim.add(
         "source",
@@ -226,6 +253,7 @@ fn deliveries(requests: &[Tick], mode: Partition, workers: usize) -> Vec<(Tick, 
             queued: Fifo::new(2).unwrap(),
             credit: Credit::new(2).unwrap(),
             awaiting_retry: false,
+            observations,
         },
     );
     let b = sim.add("receiver", Placement::new(1, 0), Receiver);
@@ -242,16 +270,79 @@ fn deliveries(requests: &[Tick], mode: Partition, workers: usize) -> Vec<(Tick, 
             ..Default::default()
         })
         .unwrap();
-    report
-        .trace
-        .into_iter()
-        .filter(|e| e.dst == b)
+    assert_eq!(report.plan.workers, workers);
+    let split = mode != Partition::Single;
+    assert_eq!(report.plan.domains[a] != report.plan.domains[b], split);
+    let crossings = if split { 2 * requests.len() as u64 } else { 0 };
+    assert_eq!(report.cross_events, crossings);
+    let mut observed = Observation {
+        source: rows.into_iter().collect(),
+        deliveries: vec![],
+        refunds: vec![],
+    };
+    let mut offered = vec![];
+    for e in report.trace {
+        let record = [e.at, u64::from(e.payload)];
+        match (e.src, e.dst, e.input) {
+            (None, dst, 0) if dst == a => offered.push(record),
+            (Some(src), dst, 0) if src == a && dst == b => {
+                assert_eq!(e.seq, observed.deliveries.len() as u64);
+                observed.deliveries.push(record);
+            }
+            (Some(src), dst, 1) if src == b && dst == a => {
+                assert_eq!(e.seq, observed.refunds.len() as u64);
+                observed.refunds.push(record);
+            }
+            _ => panic!("unexpected event {e:?}"),
+        }
+    }
+    let inputs: Vec<_> = requests
+        .iter()
         .enumerate()
-        .map(|(i, e)| {
-            assert_eq!(e.seq, i as u64);
-            (e.at, e.payload)
-        })
+        .map(|(i, &t)| [t, i as u64 + 1])
+        .collect();
+    assert_eq!(offered, inputs);
+    observed
+}
+
+fn deliveries(requests: &[Tick], mode: Partition, workers: usize) -> Vec<(Tick, u8)> {
+    observe(requests, mode, workers)
+        .deliveries
+        .into_iter()
+        .map(|[t, id]| (t, u8::try_from(id).unwrap()))
         .collect()
+}
+
+// formal/replay.py supplies all TLC inputs. Normal Cargo runs use one hand-checked case.
+#[test]
+fn replay_backpressure_inputs() {
+    let cases = std::env::var("GEMN_TLA_INPUTS").unwrap_or_else(|_| "0 1 3".into());
+    assert!(!cases.trim().is_empty());
+    for line in cases.lines() {
+        let requests: Vec<Tick> = line
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let base = observe(&requests, Partition::Single, 1);
+        for workers in [1, 2] {
+            assert_eq!(
+                observe(&requests, Partition::Chip, workers),
+                base,
+                "input {requests:?}, {workers} workers"
+            );
+        }
+        if requests == [0, 1, 3] {
+            assert_eq!(base.source[1], [1, 0, 2, 2, 1, 1, 2]);
+            assert_eq!(base.source[2], [2, 2, 0, 0, 0, 0, 4]);
+            assert_eq!(base.deliveries, [[9, 1], [11, 2], [21, 3]]);
+            assert_eq!(base.refunds, [[12, 1], [14, 2], [24, 3]]);
+        }
+        // All fields are arrays of unsigned integers, so the output is also JSON.
+        println!(
+            "GEMN_TRACE [{requests:?},{:?},{:?},{:?}]",
+            base.source, base.deliveries, base.refunds
+        );
+    }
 }
 
 #[test]
