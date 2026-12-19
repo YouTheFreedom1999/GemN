@@ -6,7 +6,13 @@
 
 ## 回归结果与复跑
 
-`86bdb5e`，2026-12-19，Apple Silicon / macOS，Rust 1.100.1。默认功能全部目标通过 93 项，全功能 Debug 和 Release 各通过 130 项，均无失败或忽略。另有 6 项文档测试、4 项 CLI 与 MCP 端到端测试通过。不同构建共享用例，数量不能相加。Linux 进程检查点单独验收。
+2026-12-19，Apple Silicon / macOS，Rust 1.100.1。基线 `61be6bd` 通过原有 130 项全功能测试。把本轮扩展后的测试放回基线代码，150 项中有 18 项失败，另有 2 项控制脚本测试失败，字段误写为 `#[writable(false)]` 也能通过编译并获得写权限。多项失败可能指向同一个缺陷。
+
+修复版 `1666ba5` 默认构建通过 105 项，全功能 Debug 与 Release 各通过 150 项，均无失败或忽略。另有 7 项文档测试、6 项 CLI 与 MCP 端到端测试通过。不同构建共享用例，数量不能相加。Linux 进程检查点在虚拟机内单独验收。
+
+4 个可选功能共 16 种组合。默认、单独启用每个功能、`trace,rpc`、全功能这 7 种运行全部测试目标，另外 9 种执行 `cargo check --locked --all-targets --features <组合>`。
+
+在 macOS 上执行 `python3 scripts/coverage.py`，`src/` 下 17 个文件的行覆盖率为 93.27%（3,753 / 4,024），函数覆盖率为 90.20%（460 / 510）。不含分支覆盖率、派生宏、独立 fork 库或虚拟机内的执行记录。
 
 [完整复跑命令](../README.md) · [内核原理](INTERNALS.md) · [后续演进](ROADMAP.md)
 
@@ -17,9 +23,21 @@ cargo test --locked --test acceptance -- s0 f01 --test-threads=1
 cargo test --locked --test acceptance -- d0 p0 --test-threads=1
 cargo test --locked --release --test regression
 cargo test --locked --test parallel_stress inner_progress
+cargo test --locked --all-features --test schedule_edges --test trace_edges --test control_edges
+cargo test --locked --all-features --test checkpoint --test trigger_oracle --test observe --test rpc
 ```
 
 失败时保留版本、命令、种子、实际域和线程映射、首个差异及前后状态。缩小输入并写成能稳定复现的测试，修复后重跑三种配置。
+
+### 专项回归
+
+| 验证视角 | 操作与通过条件 |
+|---|---|
+| [怀疑并行结果](../tests/schedule_edges.rs) | 在最后可用的时钟沿附近发送，越界时带宽和序号不变，同拍重发成功。双路径消息经过 10 次暂停和迁移后仍同批采样。多个组共享线程时，无关的长延迟链路不能让独立时钟长期阻塞邻组 |
+| [专挑 Trace 边界](../tests/trace_edges.rs) | 忙时重试保留轮次和目标端口。切通道或扩容中途撞名，原文件不变，新分片不残留。非空块的节点或种类位图全零时查询报错 |
+| 输错命令后继续操作 | [RPC](../tests/rpc.rs) 与 [MCP](../scripts/test_control.py) 拒绝重复键和错放的参数，后续合法操作仍有效。[写 1 清零寄存器](../tests/control_edges.rs) 记回读值，写入中断或回读失败后禁止继续推进 |
+| [假设保存会失败](../tests/checkpoint.rs) | 容量 2 时依次保存 0、10、10 拍，保留 0 和最新的 10。一次需淘汰两份快照时，创建失败仍能使用旧快照，重试成功才释放资源 |
+| [独立核对调试结果](../tests/trigger_oracle.rs) | 观察间隔 8、下个输入在 2⁴⁸ 拍，第 2 拍满足条件时 `Accurate` 在第 8 拍暂停。加私有断点前后，导出的 [Trace 行及序号](../tests/observe.rs) 一致。超出地址空间的 [SRAM 和流水线](../tests/components.rs) 返回错误 |
 
 ## 1　事件、分域和并发
 
@@ -87,7 +105,7 @@ cargo test --locked --test parallel_stress inner_progress
 | [断点](../tests/observe.rs) 与 [逐拍对照](../tests/trigger_oracle.rs) | 64 组稀疏输入、4 种间隔、不同持续拍数和三种精度共 2,304 次，首个命中拍和精确暂停边界均匹配。普通记录被覆盖仍能捕捉短脉冲 |
 | [Trace 存储](../tests/trace_store.rs) | 检查异步队列、分片复用、丢弃和覆盖计数、损坏块、未提交文件和写入失败。同步、异步文件与 537,600 条交付逐条核对，见 [开销实测](trace.md) |
 | [RPC](../tests/rpc.rs) 与 [适配器](../scripts/test_control.py) | 非法参数、越权操作不能推进，CLI 与 MCP 控制同一示例均可命中断点 |
-| [外部输入](../tests/external.rs) | 最早轮询点、因果延迟、同拍记录回放顺序符合约定。未接真实设备 |
+| [外部输入](../tests/external.rs) | 最早轮询点、因果延迟、同拍回放顺序符合约定。1、2 线程间切换后的 18 条事件与单线程回放一致。未接真实设备 |
 | [Linux 检查点](../gemn-fork/tests_runner.rs) | v86 中 Debian Linux 6.1 i686、musl Release 实际保存两个快照，三次成功回放，另一次故意失败后可重试，主线不变。macOS 仅验证进程快照拒绝路径，另测[保留策略](../tests/checkpoint.rs) |
 
 ## 4　历史缺陷与基准
@@ -105,7 +123,7 @@ cargo test --locked --test parallel_stress inner_progress
 
 跨域消息含同线程两域之间的消息。跨线程统计还要按当时的 `Plan.assignment` 过滤。Core 32 线程曾单次耗时 97.29 ms，随后七次未复现。独占组连续执行最多 8 个内窗口后，分派次数从 2,089 降到 1,321，耗时改善有限。
 
-历史回归的全功能 Debug 和 Release 分别在 `9d24cff`、`015fe78`、`bfd781c` 各通过 27、66、92 项。`bfd781c` 测得 9 个内核源文件行覆盖率 96.16%、函数覆盖率 95.69%，未测分支覆盖率。新版本可安装 `llvm-tools` 后运行 `python3 scripts/coverage.py`，逐行记录见 `target/instrumented/lines.txt`。
+历史回归的全功能 Debug 和 Release 分别在 `9d24cff`、`015fe78`、`bfd781c` 各通过 27、66、92 项。`86bdb5e` 的默认构建通过 93 项，全功能 Debug 和 Release 各通过 130 项。`bfd781c` 测得 9 个内核源文件行覆盖率 96.16%、函数覆盖率 95.69%，未测分支覆盖率。两次覆盖的文件范围不同。复跑覆盖率需安装 `llvm-tools`，逐行记录见 `target/instrumented/lines.txt`。
 
 ## 5　仍需验证
 
