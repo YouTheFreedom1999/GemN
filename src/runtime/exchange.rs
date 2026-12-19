@@ -229,6 +229,9 @@ struct Group {
     members: BTreeSet<usize>,
     width: Option<Tick>,
     next: Option<Tick>,
+    // Batches from another group cannot be imported until the outer barrier.
+    // A nearer local wakeup must not consume their notification.
+    deferred: Option<Tick>,
     waiting: usize,
 }
 fn limit(at: Tick, width: Option<Tick>) -> u128 {
@@ -382,7 +385,11 @@ fn drive<M>(
                 })?;
             }
             for (target, t) in reply.notifications {
-                earlier(&mut groups[target].next, t)
+                if target == index {
+                    earlier(&mut groups[target].next, t);
+                } else {
+                    earlier(&mut groups[target].deferred, t);
+                }
             }
             let group = &mut groups[index];
             if let Some(t) = reply.local {
@@ -391,6 +398,13 @@ fn drive<M>(
             group.waiting -= 1;
             if group.waiting == 0 {
                 dispatch.push_back(index)
+            }
+        }
+        // All producers have published. The next job for each group may
+        // now import every batch released at this outer boundary.
+        for group in &mut groups {
+            if let Some(t) = group.deferred.take() {
+                earlier(&mut group.next, t);
             }
         }
     }

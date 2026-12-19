@@ -361,6 +361,35 @@ impl<M> Worker<M> {
     }
 }
 
+// Each successfully scheduled message or local timer consumes exactly one
+// source sequence number. Include external injections separately. This check
+// also runs without tracing and adds no synchronization in the event loop.
+fn verify_drain<M>(workers: &[Worker<M>], injected: u64) -> Result<u64, Error> {
+    let mut issued = injected;
+    let mut delivered = 0u64;
+    for worker in workers {
+        delivered = delivered
+            .checked_add(worker.stats.events)
+            .ok_or(Error::Overflow)?;
+        for (&id, domain) in &worker.domains {
+            if let Some(at) = domain.next() {
+                return Err(Error::Worker(format!(
+                    "premature stop: domain {id} has work at tick {at}"
+                )));
+            }
+            for node in domain.nodes.values() {
+                issued = issued.checked_add(node.seq).ok_or(Error::Overflow)?;
+            }
+        }
+    }
+    if issued != delivered {
+        return Err(Error::Worker(format!(
+            "event count mismatch: {issued} issued, {delivered} delivered"
+        )));
+    }
+    Ok(delivered)
+}
+
 pub(super) fn run<M: Send>(
     sim: Simulation<M>,
     plan: Plan,
@@ -403,8 +432,10 @@ pub(super) fn run<M: Send>(
         remaining: AtomicU64::new(opts.max_events),
         cancelled: AtomicBool::new(false),
     };
+    let injected = sim.initial.len() as u64;
     let (windows, cross_events, outer_windows) =
         exchange::execute(&ctl, &mut workers, sim.initial)?;
+    let events = verify_drain(&workers, injected)?;
     let mut trace = Vec::new();
     let mut stats = Vec::new();
     for worker in workers {
@@ -422,11 +453,32 @@ pub(super) fn run<M: Send>(
     Ok(Report {
         plan,
         trace,
-        events: stats.iter().map(|s| s.events).sum(),
+        events,
         last_tick: stats.iter().map(|s| s.last_tick).max().unwrap_or(0),
         windows,
         outer_windows,
         cross_events,
         stats,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_guard_rejects_unaccounted_delivery_and_pending_clock_without_trace() {
+        let mut workers = [Worker::<()>::new()];
+        assert!(matches!(verify_drain(&workers, 1),
+            Err(Error::Worker(s)) if s.contains("1 issued, 0 delivered")));
+        workers[0].stats.events = 1;
+        assert!(matches!(verify_drain(&workers, 0),
+            Err(Error::Worker(s)) if s.contains("0 issued, 1 delivered")));
+        assert_eq!(verify_drain(&workers, 1), Ok(1));
+        let mut domain = Domain::new();
+        domain.active.entry(99).or_default().ticks.push(0);
+        workers[0].domains.insert(7, domain);
+        assert!(matches!(verify_drain(&workers, 1),
+            Err(Error::Worker(s)) if s.contains("domain 7 has work at tick 99")));
+    }
 }
