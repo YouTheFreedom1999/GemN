@@ -28,20 +28,33 @@ pub(super) struct Route {
     pub dst: NodeId,
     pub input: Port,
     link: Link,
+    last_edge: Tick,
     free_at: Tick,
 }
 impl Route {
-    pub fn new(dst: NodeId, input: Port, link: Link) -> Result<Self, Error> {
+    pub fn new(
+        dst: NodeId,
+        input: Port,
+        link: Link,
+        dst_period: Option<Tick>,
+    ) -> Result<Self, Error> {
         if link.rate == Some(0) {
             return Err(Error::Invalid("link bandwidth cannot be zero".into()));
         }
         link.latency
             .checked_add(u64::from(link.rate.is_some()))
             .ok_or(Error::Overflow)?;
+        // Reject unsampleable arrivals on the sender, before consuming a
+        // sequence number or bandwidth. Zero periods fail topology validation.
+        let last_edge = match dst_period {
+            None | Some(0) => Tick::MAX,
+            Some(period) => Tick::MAX - Tick::MAX % period,
+        };
         Ok(Self {
             dst,
             input,
             link,
+            last_edge,
             free_at: 0,
         })
     }
@@ -53,6 +66,9 @@ impl Route {
         let duration = self.link.rate.map_or(0, |rate| bytes.div_ceil(rate));
         let end = now.checked_add(duration).ok_or(Error::Overflow)?;
         let arrival = end.checked_add(self.link.latency).ok_or(Error::Overflow)?;
+        if arrival > self.last_edge {
+            return Err(Error::Overflow);
+        }
         Ok((end, arrival))
     }
 }
@@ -148,7 +164,7 @@ impl<M> Context<'_, M> {
         if route.free_at > self.now {
             #[cfg(feature = "trace")]
             if let Some(p) = &mut self.probe {
-                p.busy(out, route.free_at)?;
+                p.busy(out, route.dst, route.input, self.round, route.free_at)?;
             }
             return Ok(Err(payload));
         }

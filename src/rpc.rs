@@ -1,6 +1,7 @@
 //! Local, synchronous, newline-framed JSON-RPC 2.0 subset for a paused session.
 //! The embedding process chooses access once. No network listener or file paths.
 use crate::{Error, Session};
+use serde::{Deserialize, de};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
@@ -114,6 +115,13 @@ pub fn request<M: Send>(s: &mut Session<M>, access: Access, msg: &Value) -> Opti
     if !id.is_string() && !id.is_number() && !id.is_null() {
         return invalid();
     }
+    // A misplaced argument on a zero-argument command must not execute it.
+    if msg.as_object().is_some_and(|obj| {
+        obj.keys()
+            .any(|k| !matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params"))
+    }) {
+        return Some(fault(id, -32600, "unexpected top-level member"));
+    }
     let (keys, permission): (&[&str], Access) = match method {
         "status" | "models" => (&[], Access::ReadOnly),
         "inspect" => (&["node"], Access::ReadOnly),
@@ -156,6 +164,62 @@ pub fn request<M: Send>(s: &mut Session<M>, access: Access, msg: &Value) -> Opti
     })
 }
 
+// Decoding directly into Value would silently replace a duplicate method or
+// argument with its last occurrence, possibly changing the operation.
+struct Wire(Value);
+
+impl<'de> Deserialize<'de> for Wire {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(WireVisitor).map(Wire)
+    }
+}
+
+struct WireVisitor;
+impl<'de> de::Visitor<'de> for WireVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON with unique object keys")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut fields = serde_json::Map::new();
+        while let Some((key, Wire(value))) = map.next_entry::<String, Wire>()? {
+            if fields.insert(key, value).is_some() {
+                return Err(de::Error::custom("duplicate JSON key"));
+            }
+        }
+        Ok(Value::Object(fields))
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(Wire(value)) = seq.next_element()? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+}
+
 /// Serve one trusted input stream. EOF returns the paused session to its owner.
 pub fn serve<M: Send>(
     s: &mut Session<M>,
@@ -181,7 +245,7 @@ pub fn serve<M: Send>(
             ));
         }
         let reply = match serde_json::from_slice(&line) {
-            Ok(msg) => request(s, access, &msg),
+            Ok(Wire(msg)) => request(s, access, &msg),
             Err(_) => Some(fault(&Value::Null, -32700, "parse error")),
         };
         if let Some(reply) = reply {

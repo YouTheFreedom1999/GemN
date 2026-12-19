@@ -37,7 +37,15 @@ fn expand(input: DeriveInput, model: bool) -> TokenStream {
             });
             continue;
         }
-        let writable = field.attrs.iter().any(|a| a.path().is_ident("writable"));
+        let mut writable = false;
+        for attr in field.attrs.iter().filter(|a| a.path().is_ident("writable")) {
+            if writable || !matches!(attr.meta, syn::Meta::Path(_)) {
+                return syn::Error::new_spanned(attr, "use a single #[writable] with no arguments")
+                    .to_compile_error()
+                    .into();
+            }
+            writable = true;
+        }
         let mut skip = false;
         for attr in field.attrs.iter().filter(|a| a.path().is_ident("inspect")) {
             if let Err(err) = attr.parse_nested_meta(|meta| {

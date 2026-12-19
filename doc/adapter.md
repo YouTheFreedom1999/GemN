@@ -34,7 +34,7 @@ EOF
 
 ## 直接调用 Rust 服务
 
-嵌入应用时用 `gemn::rpc::serve(&mut session, access, reader, writer)?`。每行一个 JSON 对象，单行最多 64 KiB。仅支持具名参数。无 `id` 的通知不执行操作。EOF 将会话交还宿主，由宿主决定是否跑完和关闭记录。单次请求可直接交给 `rpc::request`。
+嵌入应用时用 `gemn::rpc::serve(&mut session, access, reader, writer)?`。每行一个 JSON 对象，单行最多 64 KiB。仅支持具名参数。顶层只接受 `jsonrpc`、`id`、`method` 和 `params`。服务拒绝重复键，参数请放在 `params` 内。无 `id` 的通知不执行操作。EOF 将会话交还宿主，由宿主决定是否跑完和关闭记录。单次请求可直接交给 `rpc::request`。
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"inspect","params":{"node":0}}
@@ -46,7 +46,7 @@ EOF
 
 配置本地 stdio 服务，程序填 `python3`，参数填 `["/绝对路径/GemN/scripts/gemn_control.py", "--", "/绝对路径/GemN/target/debug/examples/control"]`。替换为本机的真实路径。去掉 `--cli` 就进入 MCP 模式。
 
-按 [MCP 2025-06-18 初始化流程](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle) 发送 `initialize` 和 `notifications/initialized`，再用 [tools/list 和 tools/call](https://modelcontextprotocol.io/specification/2025-06-18/server/tools) 发现和调用上表命令。支持 `ping`。例如查询字段时，`params` 填 `{"name":"inspect","arguments":{"node":0}}`。所有列出的参数均必填，field 是字符串，其余为非负 64 位整数。工具结果在 `content[0].text`，对象另有 `structuredContent`。协议错误返回 JSON-RPC error，模拟器拒绝执行时工具结果含 `isError=true`。
+按 [MCP 2025-06-18 初始化流程](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle) 发送 `initialize` 和 `notifications/initialized`，再用 [tools/list 和 tools/call](https://modelcontextprotocol.io/specification/2025-06-18/server/tools) 发现和调用上表命令。支持 `ping`。例如查询字段时，`params` 填 `{"name":"inspect","arguments":{"node":0}}`。工具参数统一放在 `params.arguments` 里。所有列出的参数均必填，field 是字符串，其余为非负 64 位整数。工具结果在 `content[0].text`，对象另有 `structuredContent`。协议错误返回 JSON-RPC error，模拟器拒绝执行时工具结果含 `isError=true`。
 
 **使用边界**　只启动可信的本地程序。程序及参数由启动者固定，直接传给子进程，不经过 shell。按 [stdio 规范](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) 和 [JSON-RPC 2.0](https://www.jsonrpc.org/specification) 每行一个 UTF-8 消息，日志只写 stderr。同步串行处理，不监听网络，不提供运行中取消。长任务建议分段推进。关闭输入结束会话，重启会创建新模型。
 

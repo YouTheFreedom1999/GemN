@@ -87,6 +87,28 @@ class Control(unittest.TestCase):
         self.assertTrue(r[6]["result"]["isError"])
         self.assertEqual(r[7]["result"]["structuredContent"]["now"], 0)
 
+    def test_mcp_rejects_ambiguous_commands_before_dispatch(self):
+        duplicate = tool(1, "run_for", delta=1).replace('"delta": 1', '"delta": 1, "delta": 9')
+        misplaced = json.dumps({**json.loads(tool(4, "step")), "end": 123})
+        replies = self.exchange([
+            *INIT, duplicate, request(2, "tools/call", name="step", end=123),
+            request(3, "tools/call", name="step", _meta={"x": float("nan")}),
+            misplaced, request(5, "tools/call", name="status", _meta={"progressToken": 5}),
+        ])
+        self.assertEqual([x["error"]["code"] for x in replies[1:5]],
+                         [-32700, -32602, -32700, -32600])
+        self.assertEqual(replies[5]["result"]["structuredContent"]["now"], 0)
+
+    def test_mcp_invalid_unicode_field_does_not_disconnect_simulator(self):
+        replies = self.exchange([
+            *INIT, tool(1, "step"),
+            tool(2, "run_until_hit", node=0, field=chr(0xD800), value=2, end=10),
+            tool(3, "status"), tool(4, "inspect", node=0),
+        ])
+        self.assertEqual(replies[2]["error"]["code"], -32602)
+        self.assertEqual(replies[3]["result"]["structuredContent"]["now"], 1)
+        self.assertEqual(replies[4]["result"]["structuredContent"]["count"]["value"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

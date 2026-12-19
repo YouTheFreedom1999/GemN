@@ -42,16 +42,42 @@ pub(crate) struct Recording {
     pub output: TraceOutput,
 }
 
-impl Recording {
-    fn new_shard(&mut self, configs: &[TraceConfig]) -> Result<Vec<Recorder>, Error> {
-        configs
-            .iter()
-            .map(|c| {
-                let shard = self.next;
-                self.next = shard.checked_add(1).ok_or(Error::Overflow)?;
-                Recorder::new(c.clone(), shard)
-            })
-            .collect()
+// Only publish shard numbers, files and workers once the entire replacement
+// is ready. Neither a failed resize nor a failed channel change owns old files.
+struct PendingShards {
+    next: usize,
+    groups: Vec<Vec<Recorder>>,
+}
+
+impl PendingShards {
+    fn new(next: usize, configs: &[TraceConfig], count: usize) -> Result<Self, Error> {
+        let mut batch = Self {
+            next,
+            groups: (0..count)
+                .map(|_| Vec::with_capacity(configs.len()))
+                .collect(),
+        };
+        for group in &mut batch.groups {
+            for config in configs {
+                let shard = batch.next;
+                batch.next = shard.checked_add(1).ok_or(Error::Overflow)?;
+                group.push(Recorder::new(config.clone(), shard)?);
+            }
+        }
+        Ok(batch)
+    }
+
+    fn commit(mut self, recording: &mut Recording) -> Vec<Vec<Recorder>> {
+        recording.next = self.next;
+        std::mem::take(&mut self.groups)
+    }
+}
+
+impl Drop for PendingShards {
+    fn drop(&mut self) {
+        for recorder in self.groups.drain(..).flatten() {
+            recorder.discard_unstarted();
+        }
     }
 }
 
@@ -72,11 +98,9 @@ impl<M: Send> Session<M> {
                 ));
             }
         }
-        let mut shards = Vec::new();
-        for _ in &self.workers {
-            shards.push(self.recording.new_shard(&configs)?);
-        }
+        let pending = PendingShards::new(self.recording.next, &configs, self.workers.len())?;
         self.close_trace()?;
+        let shards = pending.commit(&mut self.recording);
         self.recording.configs = configs;
         for (worker, shard) in self.workers.iter_mut().zip(shards) {
             worker.recorder = shard;
@@ -99,10 +123,9 @@ impl<M: Send> Session<M> {
             return Ok(());
         }
         let extra = count.saturating_sub(self.workers.len() + self.recording.spares.len());
-        for _ in 0..extra {
-            let shard = self.recording.new_shard(&self.recording.configs.clone())?;
-            self.recording.spares.push(shard);
-        }
+        let pending = PendingShards::new(self.recording.next, &self.recording.configs, extra)?;
+        let shards = pending.commit(&mut self.recording);
+        self.recording.spares.extend(shards);
         for worker in self.workers.iter_mut().rev() {
             self.recording
                 .spares
@@ -205,19 +228,27 @@ impl<'a> Probe<'a> {
         self.enabled_at(0, kind)
     }
     fn enabled_at(&self, level: u8, kind: &str) -> bool {
-        self.interested(kind)
-            || self
-                .channels
-                .iter()
-                .any(|r| level <= r.max_level && r.enabled(self.id, self.now, kind))
+        self.interested(kind) || self.exports(level, kind)
+    }
+    fn exports(&self, level: u8, kind: &str) -> bool {
+        self.channels
+            .iter()
+            .any(|r| level <= r.max_level && r.enabled(self.id, self.now, kind))
     }
     fn emit(&mut self, row: Record) -> Result<(), Error> {
         self.emit_at(0, row)
     }
     fn emit_at(&mut self, level: u8, mut row: Record) -> Result<(), Error> {
         if self.interested(&row.kind) {
-            row.order = self.state.order;
-            self.state.watch.as_mut().unwrap().rows.push(row.clone());
+            // A private subscription must not consume public trace ordinals.
+            let export = self.exports(level, &row.kind);
+            let rows = &mut self.state.watch.as_mut().unwrap().rows;
+            row.order = rows.len() as u64;
+            if !export {
+                rows.push(row);
+                return Ok(());
+            }
+            rows.push(row.clone());
         }
         row.order = self.state.order;
         self.state.order = self.state.order.checked_add(1).ok_or(Error::Overflow)?;
@@ -264,10 +295,20 @@ impl<'a> Probe<'a> {
         Ok(Some(p))
     }
 
-    pub(crate) fn busy(&mut self, out: u16, until: Tick) -> Result<(), Error> {
+    pub(crate) fn busy(
+        &mut self,
+        out: u16,
+        dst: NodeId,
+        input: u16,
+        round: u32,
+        until: Tick,
+    ) -> Result<(), Error> {
         if self.enabled("busy") {
             let mut r = Record::new(self.id, self.now, "busy").field("until", until);
             r.out = out;
+            r.dst = dst;
+            r.input = input;
+            r.round = round;
             self.tag(&mut r);
             self.emit(r)?;
         }

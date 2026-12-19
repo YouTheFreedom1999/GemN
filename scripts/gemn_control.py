@@ -40,6 +40,17 @@ def error(ident, code, message):
     return rpc(ident, error={"code": code, "message": message})
 
 
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def reject_constant(value):
+    raise ValueError(f"invalid JSON number {value}")
+
+
 def invoke(child, seq, name, args):
     if not isinstance(name, str) or name not in TOOLS:
         raise ValueError("unknown GemN tool")
@@ -50,6 +61,8 @@ def invoke(child, seq, name, args):
         if key == "field":
             if not isinstance(value, str):
                 raise ValueError("field must be a string")
+            # Reject lone JSON surrogate escapes before the Rust side loses the request ID.
+            value.encode("utf-8")
         elif type(value) is not int or not 0 <= value <= U64["maximum"]:
             raise ValueError(f"{key} must be a u64")
     body = json.dumps(rpc(seq, method=name, params=args))
@@ -85,7 +98,7 @@ class MCP:
 
     def request(self, child, seq, line):
         try:
-            req = json.loads(line)
+            req = json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_constant)
         except (ValueError, RecursionError):
             return error(None, -32700, "Parse error")
         if (not isinstance(req, dict) or req.get("jsonrpc") != "2.0"
@@ -117,6 +130,10 @@ class MCP:
             return rpc(ident, result={"tools": tools})
         if method != "tools/call":
             return error(ident, -32601, "Method not found")
+        if req.keys() - {"jsonrpc", "id", "method", "params"}:
+            return error(ident, -32600, "Unexpected top-level member")
+        if params.keys() - {"name", "arguments", "_meta"}:
+            return error(ident, -32602, "Expected tool parameters under arguments")
         try:
             reply = invoke(child, seq, params.get("name"), params.get("arguments", {}))
         except ValueError as exc:

@@ -158,10 +158,12 @@ pub struct Pipeline<T> {
 impl<T> Pipeline<T> {
     pub fn new(depth: usize) -> Result<Self, Error> {
         nonzero(depth, "pipeline depth")?;
-        Ok(Self {
-            stages: (0..depth).map(|_| None).collect(),
-            count: 0,
-        })
+        let mut stages = VecDeque::new();
+        stages.try_reserve_exact(depth).map_err(|err| {
+            Error::Invalid(format!("cannot allocate pipeline depth {depth}: {err}"))
+        })?;
+        stages.resize_with(depth, || None);
+        Ok(Self { stages, count: 0 })
     }
 
     pub fn output(&self) -> Option<&T> {
@@ -202,8 +204,13 @@ pub struct Sram<T> {
 impl<T: Clone> Sram<T> {
     pub fn new(words: usize, initial: T) -> Result<Self, Error> {
         nonzero(words, "SRAM size")?;
+        let mut cells = Vec::new();
+        cells.try_reserve_exact(words).map_err(|err| {
+            Error::Invalid(format!("cannot allocate SRAM of {words} words: {err}"))
+        })?;
+        cells.resize(words, initial);
         Ok(Self {
-            cells: vec![initial; words],
+            cells,
             output: None,
         })
     }

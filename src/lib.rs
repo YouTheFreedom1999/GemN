@@ -229,7 +229,7 @@ impl<M> Simulation<M> {
                 "unknown endpoint {src}:{out} -> {dst}:{input}"
             )));
         }
-        let route = link::Route::new(dst, input, link)?;
+        let route = link::Route::new(dst, input, link, self.nodes[dst].setup.period)?;
         match self.nodes[src].outputs.entry(out) {
             std::collections::btree_map::Entry::Vacant(e) => {
                 e.insert(route);

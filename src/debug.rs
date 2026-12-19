@@ -1,6 +1,7 @@
 //! Explicit paused-state inspection. No raw pointers or host-thread order in the API.
 use crate::{Error, NodeId, Reg, Session, Tick};
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Field {
@@ -29,11 +30,14 @@ impl<M: Send> Session<M> {
             .ok_or_else(|| Error::Invalid(format!("unknown model {id}")))?;
         let mut fields = BTreeMap::new();
         let mut duplicate = false;
-        node.model.inspect(&mut |name, value, writable| {
-            duplicate |= fields
-                .insert(name.to_owned(), Field { value, writable })
-                .is_some();
-        });
+        catch_unwind(AssertUnwindSafe(|| {
+            node.model.inspect(&mut |name, value, writable| {
+                duplicate |= fields
+                    .insert(name.to_owned(), Field { value, writable })
+                    .is_some();
+            });
+        }))
+        .map_err(|_| Error::Model(format!("inspect panicked for model {id}")))?;
         if duplicate {
             return Err(Error::Invalid("duplicate inspect field".into()));
         }
@@ -54,14 +58,31 @@ impl<M: Send> Session<M> {
         if let Some(period) = node.setup.period {
             crate::clock::edge(tick, period)?;
         }
-        node.model.debug_write(field, value)?;
+        // A validation error precedes mutation by contract. A panic can leave
+        // partial state, so only allow inspection after an interrupted write.
+        match catch_unwind(AssertUnwindSafe(|| node.model.debug_write(field, value))) {
+            Ok(result) => result?,
+            Err(_) => {
+                self.poisoned = true;
+                return Err(Error::Model(format!("debug_write panicked for model {id}")));
+            }
+        }
+        // A hand-written register can mask or clear bits on write. Keep the
+        // session stopped if the committed value cannot be read back.
+        self.poisoned = true;
+        let after = self
+            .inspect(id)?
+            .get(field)
+            .ok_or_else(|| Error::Model(format!("field {field} disappeared after write")))?
+            .value;
+        self.poisoned = false;
         self.wake_after_write(id)?;
         self.debug.edits.push(Edit {
             tick,
             node: id,
             field: field.into(),
             before,
-            after: value,
+            after,
         });
         Ok(())
     }

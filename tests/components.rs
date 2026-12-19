@@ -16,6 +16,16 @@ fn invalid_dimensions_are_rejected() {
 }
 
 #[test]
+fn impossible_pipeline_layout_is_rejected() {
+    assert!(Pipeline::<u64>::new(usize::MAX).is_err());
+}
+
+#[test]
+fn impossible_sram_layout_is_rejected() {
+    assert!(Sram::new(usize::MAX, 0_u64).is_err());
+}
+
+#[test]
 fn fifo_every_single_edge_at_depths_one_to_four() {
     for depth in 1..=4 {
         for len in 0..=depth {

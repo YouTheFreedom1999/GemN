@@ -407,6 +407,13 @@ impl Recorder {
             stats: TraceStats::default(),
         })
     }
+    // Only called on a fresh, unpublished recorder owned by PendingShards.
+    pub(crate) fn discard_unstarted(self) {
+        if let Storage::Stream { writer, path, .. } = self.store {
+            drop(writer); // Stop and join any async writer before removing its file.
+            let _ = std::fs::remove_file(path);
+        }
+    }
     pub fn enabled(&self, node: NodeId, now: Tick, kind: &str) -> bool {
         self.filter.enabled(node, now, kind)
     }

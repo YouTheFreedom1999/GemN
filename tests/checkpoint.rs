@@ -80,6 +80,53 @@ fn tiered_retention_keeps_distinct_ages_and_latest_tie() {
 }
 
 #[test]
+fn same_tick_replacement_preserves_the_only_earlier_recovery_point() -> Result<(), Error> {
+    let mut slots = Catalog::new(2, None)?;
+    let boot = slots.save_with(0, Reservation::default(), || Ok("boot"))?;
+    slots.save_with(10, Reservation::default(), || Ok("before edit"))?;
+    let edited = slots.save_with(10, Reservation::default(), || Ok("after edit"))?;
+
+    assert_eq!(slots.before_or_at(9).map(|(info, _)| info.id), Some(boot));
+    assert_eq!(slots.before_or_at(10).unwrap().0.id, edited);
+    Ok(())
+}
+
+#[test]
+fn multi_eviction_releases_resources_only_after_a_successful_retry() -> Result<(), Error> {
+    use std::rc::Rc;
+
+    let mut slots = Catalog::new(3, Some(u64::MAX))?;
+    let one = Reservation {
+        bytes: 1,
+        pinned: false,
+    };
+    let pinned = slots.save_with(0, one, || Ok(Rc::new(())))?;
+    slots.pin(pinned, true)?;
+    let mut old = Vec::new();
+    for tick in [1, 2] {
+        let image = Rc::new(());
+        old.push(Rc::downgrade(&image));
+        slots.save_with(tick, one, || Ok(image))?;
+    }
+    // The transient sum exceeds u64::MAX. Both unpinned images must go.
+    let large = Reservation {
+        bytes: u64::MAX - 1,
+        ..one
+    };
+    let failed = slots.save_with(3, large, || Err(Error::Worker("capture failed".into())));
+    assert!(matches!(failed, Err(Error::Worker(_))));
+    assert!(old.iter().all(|image| image.upgrade().is_some()));
+    let id = slots.save_with(3, large, || {
+        assert!(old.iter().all(|image| image.upgrade().is_some()));
+        Ok(Rc::new(()))
+    })?;
+    assert_eq!(id, 4);
+    assert_eq!(slots.list().map(|s| s.id).collect::<Vec<_>>(), [pinned, id]);
+    assert!(old.iter().all(|image| image.upgrade().is_none()));
+    Ok(())
+}
+
+#[test]
 fn platform_and_live_thread_guards() {
     #[cfg(not(all(feature = "fork", target_os = "linux")))]
     assert_eq!(

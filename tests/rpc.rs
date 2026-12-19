@@ -84,6 +84,16 @@ fn rights_are_granted_by_the_host_and_edits_are_logged() {
     assert_eq!(s.resume().unwrap().events, 3);
 }
 
+fn exchange(s: &mut Session<u8>, input: &[u8]) -> Vec<Value> {
+    let mut out = Vec::new();
+    rpc::serve(s, Access::Control, input, &mut out).unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect()
+}
+
 #[test]
 fn framed_rpc_rejects_malformed_and_oversize_requests_without_advancing() {
     let mut s = session();
@@ -92,13 +102,7 @@ fn framed_rpc_rejects_malformed_and_oversize_requests_without_advancing() {
 {"jsonrpc":"2.0","method":"step"}
 {"jsonrpc":"2.0","method":"status","id":7}
 "#;
-    let mut out = Vec::new();
-    rpc::serve(&mut s, Access::Control, &input[..], &mut out).unwrap();
-    let replies = String::from_utf8(out)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .collect::<Vec<_>>();
+    let replies = exchange(&mut s, input);
     assert_eq!(replies.len(), 3);
     assert_eq!(replies[0]["error"]["code"], -32700);
     assert_eq!(replies[1]["error"]["code"], -32600);
@@ -139,4 +143,35 @@ fn exact_breakpoint_and_query_can_share_one_session() {
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|r| r["now"] == 3));
     assert_eq!(s.resume().unwrap().events, 3);
+}
+
+#[test]
+fn duplicate_wire_keys_never_dispatch_a_command() {
+    let mut s = session();
+    let input = br#"{"jsonrpc":"2.0","method":"status","method":"step","id":1}
+{"jsonrpc":"2.0","method":"run_for","params":{"delta":1,"d\u0065lta":9},"id":2}
+{"jsonrpc":"2.0","method":"run_for","params":{"delta":2},"id":"ok"}
+"#;
+    let replies = exchange(&mut s, input);
+    assert_eq!(s.now(), 2);
+    assert_eq!(replies[0]["error"]["code"], -32700);
+    assert_eq!(replies[1]["error"]["code"], -32700);
+    assert_eq!(replies[2]["id"], "ok");
+    assert_eq!(replies[2]["result"]["now"], 2);
+}
+
+#[test]
+fn misplaced_or_null_params_do_not_advance_and_u64_is_exact() {
+    let mut s = session();
+    let input = br#"{"jsonrpc":"2.0","method":"step","id":1,"end":123}
+{"jsonrpc":"2.0","method":"step","id":2,"params":null}
+{"jsonrpc":"2.0","method":"status","id":null}
+{"jsonrpc":"2.0","method":"run_until","id":3,"params":{"end":18446744073709551615}}
+"#;
+    let replies = exchange(&mut s, input);
+    assert_eq!(replies[0]["error"]["code"], -32600);
+    assert_eq!(replies[1]["error"]["code"], -32602);
+    assert_eq!(replies[2].get("id"), Some(&Value::Null));
+    assert_eq!(replies[2]["result"]["now"], 0);
+    assert_eq!(replies[3]["result"]["now"].as_u64(), Some(u64::MAX));
 }

@@ -172,7 +172,13 @@ fn disconnected(task: &mut Option<JoinHandle<Result<(), Error>>>) -> Error {
 }
 impl Writer {
     pub(super) fn create(path: &Path, queue: usize) -> Result<Self, Error> {
-        let mut file = File::create_new(path).map_err(failure)?;
+        let file = File::create_new(path).map_err(failure)?;
+        Self::open(file, queue).inspect_err(|_| {
+            // A header write or thread startup failed after exclusive creation.
+            let _ = std::fs::remove_file(path);
+        })
+    }
+    fn open(mut file: File, queue: usize) -> Result<Self, Error> {
         file.write_all(MAGIC)
             .and_then(|()| file.write_all(&0u64.to_le_bytes()))
             .map_err(failure)?;
@@ -388,7 +394,16 @@ pub(super) fn read(
         offset = offset
             .checked_add(48 + size.min(MAX_BYTES))
             .ok_or_else(invalid)?;
-        if size > MAX_BYTES || offset > end || count == 0 || count > size / 12 || lo > hi {
+        // A nonempty block must set at least one bit in each bitmap.
+        // Reject impossible headers before deciding to skip the payload.
+        if size > MAX_BYTES
+            || offset > end
+            || count == 0
+            || count > size / 12
+            || lo > hi
+            || nodes == 0
+            || kinds == 0
+        {
             return Err(invalid());
         }
         if hi < filter.start

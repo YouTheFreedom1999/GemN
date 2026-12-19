@@ -388,3 +388,24 @@ fn a_sampled_watch_skips_trillions_of_empty_samples_without_shifting_phase() {
     assert_eq!(hit.paused_at, (t / 10 + 1) * 10);
     assert_eq!(hit.tick, hit.paused_at - 1);
 }
+
+#[test]
+fn private_watch_does_not_renumber_exported_rows() -> Result<(), Error> {
+    let run = |watch| {
+        let mut s = pair();
+        let mut c = TraceConfig::memory();
+        c.filter.kinds = vec!["Grant".into()];
+        s.set_trace(c)?;
+        if watch {
+            let hit = s.run_until_hit(5, &Trigger::on(0, "Mark"))?.unwrap();
+            assert_eq!(hit.tick, 0);
+        } else {
+            s.run_until(5)?;
+        }
+        s.resume()?.recording.query(&Filter::default())
+    };
+    let baseline = run(false)?;
+    assert_eq!(baseline.len(), 2);
+    assert_eq!(run(true)?, baseline);
+    Ok(())
+}

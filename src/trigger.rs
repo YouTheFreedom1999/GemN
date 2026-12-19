@@ -195,7 +195,10 @@ impl<M: Send> Session<M> {
                     let paused_at = if rule.precision == Precision::Exact {
                         tick + 1
                     } else {
-                        boundary
+                        // Skip empty quanta, but stop at the end of the one
+                        // containing the hit, even when the next event is far away.
+                        let left = rule.quantum - (tick - start) % rule.quantum;
+                        boundary.min(tick.saturating_add(left))
                     };
                     self.run_until(paused_at)?;
                     return Ok(Some(Hit { tick, paused_at }));

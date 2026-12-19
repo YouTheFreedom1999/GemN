@@ -96,6 +96,9 @@ impl<T> Catalog<T> {
         {
             let bucket = |s: &Info| now.saturating_sub(s.tick).leading_zeros();
             let mut populations = [0usize; 65];
+            // The pending image occupies the age-zero bucket if the save
+            // commits, but only existing, unpinned images can be evicted.
+            populations[Tick::BITS as usize] = 1;
             for s in &slots {
                 populations[bucket(s) as usize] += 1;
             }

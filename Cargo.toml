@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = []
-rpc = ["dep:serde_json"]
+rpc = ["dep:serde_json", "dep:serde"]
 trace = ["dep:gemn-derive"]
 fork = ["dep:gemn-fork"]
 config = ["dep:serde", "dep:toml"]

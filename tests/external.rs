@@ -76,6 +76,38 @@ fn every_call_returns_to_host_at_the_nearest_port_boundary() -> Result<(), Error
 }
 
 #[test]
+fn pending_external_inputs_survive_worker_migration_and_replay() -> Result<(), Error> {
+    let start_pair = || {
+        let mut sim = Simulation::new();
+        sim.add("a", Placement::new(0, 0), Sink);
+        sim.add("b", Placement::new(1, 0), Sink);
+        sim.start(Options {
+            trace: true,
+            ..Default::default()
+        })
+    };
+    let mut s = start_pair()?;
+    let mut io = External::new();
+    io.register(0, 0, Mode::Live, Sync::Lookahead(3))?;
+    io.register(1, 0, Mode::Causal { min_delay: 2 }, Sync::Window(5))?;
+    for t in [2, 4, 5, 7, 9, 10] {
+        assert_eq!(io.advance(&mut s, 10)?, t);
+        io.live(&mut s, 0, 0, 1)?;
+        io.live(&mut s, 0, 0, 2)?; // same port and timestamp, distinct inputs
+        io.causal(&mut s, 1, 0, t - 1, t + 1, 3)?;
+        s.resize(3 - s.plan().workers)?;
+    }
+    let online = s.resume()?;
+    assert_eq!(online.events, 18);
+    let mut replay = start_pair()?;
+    for record in io.records() {
+        record.replay(&mut replay)?;
+    }
+    assert_eq!(online.trace, replay.resume()?.trace);
+    Ok(())
+}
+
+#[test]
 fn invalid_contracts_and_late_inputs_leave_no_record_or_sequence_gap() -> Result<(), Error> {
     let mut session = start()?;
     let mut io = External::new();

@@ -73,6 +73,13 @@ fn compare_sparse_watches_to_a_tick_by_tick_reference() -> Result<(), Error> {
                         hit.map(|h| h.tick),
                         "seed={i} d={duration} q={quantum} precision={precision:?}"
                     );
+                    if let Some(h) = hit {
+                        assert_eq!(s.now(), h.paused_at);
+                        assert!(
+                            (1..=quantum).contains(&(h.paused_at - h.tick)),
+                            "seed={i} d={duration} q={quantum} precision={precision:?} {h:?}"
+                        );
+                    }
                     if precision == Precision::Exact {
                         assert_eq!(s.now(), answer.map_or(100, |t| t + 1));
                     }
@@ -83,5 +90,30 @@ fn compare_sparse_watches_to_a_tick_by_tick_reference() -> Result<(), Error> {
         }
     }
     assert_eq!(checked, 2304);
+    Ok(())
+}
+
+#[test]
+fn accurate_stops_in_the_hit_window_even_in_an_idle_gap() -> Result<(), Error> {
+    let far = 1_u64 << 48;
+    // True at arm, true after a callback, and a final window truncated by end.
+    for (initial, first, duration, end, tick, paused_at) in [
+        (true, far, 3, u64::MAX, 2, 8),
+        (false, 3, 10, far, 12, 19),
+        (true, far, 10, 11, 9, 11),
+        (true, u64::MAX, u64::MAX, u64::MAX, u64::MAX - 1, u64::MAX),
+    ] {
+        let mut sim = Simulation::new();
+        sim.add("pin", Placement::new(0, 0), Pin { high: initial });
+        sim.inject(0, 0, first, u8::from(!initial))?;
+        let mut session = sim.start(Options::default())?;
+        let mut rule = Trigger::when(0, "high", 1);
+        rule.duration = duration;
+        rule.quantum = 8;
+        let hit = session.run_until_hit(end, &rule)?.unwrap();
+        assert_eq!((hit.tick, hit.paused_at), (tick, paused_at));
+        assert_eq!(session.now(), paused_at);
+        assert_eq!(session.resume()?.events, 1);
+    }
     Ok(())
 }

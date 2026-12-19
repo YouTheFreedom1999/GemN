@@ -276,18 +276,16 @@ impl Schedule {
                     earlier(&mut outer_width, delay)
                 }
             }
-            // Disconnected groups have no finite outer barrier. Give isolated
-            // groups sharing a worker a one-tick quantum so an endless clock
-            // cannot monopolize the worker. Empty ticks are still skipped.
-            if outer_width.is_none() {
-                let mut users = vec![0; plan.workers];
-                for &id in groups.iter().flat_map(|group| &group.members) {
-                    users[id] += 1;
-                }
-                for group in &mut groups {
-                    if group.width.is_none() && group.members.iter().any(|&id| users[id] > 1) {
-                        group.width = Some(1);
-                    }
+            // A group without an inner barrier may occupy a shared worker
+            // until the outer barrier, which can be absent or arbitrarily far
+            // away. Give it a one-tick quantum. Empty ticks are still skipped.
+            let mut users = vec![0; plan.workers];
+            for &id in groups.iter().flat_map(|group| &group.members) {
+                users[id] += 1;
+            }
+            for group in &mut groups {
+                if group.width.is_none() && group.members.iter().any(|&id| users[id] > 1) {
+                    group.width = Some(1);
                 }
             }
         } else {
