@@ -71,16 +71,12 @@ fn main() -> Result<(), Error> {
 
 **时间边界看执行时刻。** `Event.at` 早于暂停点的消息仍可能在等待采样。需要执行最后一个可表示的 `Tick::MAX` 时，调用 `resume`。此时再调用 `step` 需要表示下一个全局 Tick，会报告溢出。
 
-## 为什么能安全调整线程数
+## 调整线程时注意什么
 
-[调度器](../src/runtime/exchange.rs) 把外层窗口截到请求的暂停点，内层窗口随之截短。即使没有任何跨域链路，也会在指定位置停下。收齐所有回复并等待工作线程退出后，框架把集中转发和直连双缓冲中尚未交付的消息移入目标域队列。此时相关释放边界均已满足，事件原始到达时间保持不变。
-
-[Session](../src/runtime.rs) 持有模型、事件堆、活跃沿、引脚、链路占用和序号。修改线程数只迁移完整域，下一次推进时重建工作线程和通信通道。实例注册顺序、仿真域和同步组保持不变，载荷无需实现 `Clone`。短距离反复单步会反复创建工作线程，吞吐测试建议一次跑完。
+[内核](INTERNALS.md) 在每段结束后收齐消息，保留完整域和在途状态。下一段重建工作线程和通信通道，模型与载荷都无需克隆。反复单步会增加线程启动开销。
 
 - **手动调整。** `resize` 和 `remap` 在暂停点显式调用。CPU 亲和性由操作系统管理。`Partition::Single` 始终只有一个域，计划中需要更多工作线程时请在启动前按 Chip 或 Core 分域。
 - **统计范围。** `Report.plan` 反映最后一次映射。每次缩容时，旧线程 i 的历史统计累加到 `i % 新线程数`。跨段统计总量和完整事件轨迹保留，窗口数可因切段增加。比较不同线程布局时按事件、实际回调和最终状态验收。
 - **错误处理。** 输入时间不合法、无效映射或步长溢出会拒绝该请求，原暂停状态可继续使用。执行失败时部分模型可能已经改变，不能从失败的 Session 继续跑。`max_events` 是整个 Session 的预算，暂停和调整线程不会重置它。
 
-验收用例见 [tests/session.rs](../tests/session.rs)。在仓库根目录运行 `cargo test --locked --release --test session`，可核对四种传输与同步组合中的跨域在途消息、限速出口唤醒、组合刷新、空闲注入、预算与极限时间。
-
-[跨时钟压力测试](../tests/parallel_stress.rs) 让四条 Credit 环路在传输中和长时间空闲后切换 3 → 1 → 4 → 1 → 2 个线程。固定两个种子，覆盖四种传输与同步组合，逐拍核对独立计算的输入批次并与单域轨迹对照。单独执行 `cargo test --locked --release --test parallel_stress migrating_credit_loops`。
+用 `cargo test --locked --release --test session` 复跑暂停用例，用 `cargo test --locked --release --test parallel_stress migrating_credit_loops` 检查在途消息和长空闲后的多次迁移。对照要求见 [验收与回归](VALIDATION.md)。

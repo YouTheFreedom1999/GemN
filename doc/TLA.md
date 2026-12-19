@@ -2,7 +2,7 @@
 
 给编写和评审模拟器的 AI。**先用硬件协议写出允许的行为，再用实测轨迹检查 Rust 是否遵守它。** 如果两边都从同一段 Rust 分支翻译，少扣一次额度的错误可能在两边同时出现。
 
-[GemN 建模接口](API.md) · [内核时序](INTERNALS.md) · [Rust 建模指南](../docs/AI建模指南.md) · [可运行的形式化实验](../formal/README.md)
+[GemN 建模接口](API.md) · [内核时序](INTERNALS.md) · [Rust 建模指南](MODELING.md) · [可运行的形式化实验](../formal/README.md)
 
 ## 1　先跑通一个例子
 
@@ -21,16 +21,7 @@ flowchart LR
     F --> T["加入 Rust 回归"]
 ```
 
-在仓库根目录使用 Rust stable、Python 3.9+、Java 21 和 [tla2tools.jar v1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)。把 `JAR` 换成本机路径。若 Java 未在 PATH 中，可设置 `JAVA` 为可执行文件路径。
-
-```sh
-export JAR=/path/to/tla2tools.jar
-cargo test --locked --test components replay_backpressure_inputs -- --exact --nocapture
-python3 formal/check.py "$JAR"
-python3 formal/replay.py "$JAR"
-```
-
-第一条测试只用 Rust 跑手算样例。`check.py` 检查两份独立规格和六个故障配置。`replay.py` 才会导出输入、运行 Rust、校验实测轨迹，并要求三条篡改轨迹分别失败。加 `--verbose` 查看 TLC 反例。普通仿真和 Cargo 测试无需 Java。
+先运行 `cargo test --locked --test components replay_backpressure_inputs -- --exact --nocapture` 核对手算样例。再按 [TLC 实验的复查步骤](../formal/README.md#如何复查)检查规格、故障反例和 Rust 轨迹。Java 与 TLC 只用于形式化检查。
 
 ## 2　写代码前先交一张合约表
 

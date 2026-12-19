@@ -1,4 +1,4 @@
-//! Black-box tests. Case IDs are listed in docs/验收方案.md.
+//! Black-box tests. Case IDs are listed in doc/VALIDATION.md.
 use gemn::*;
 use std::{sync::mpsc, thread, time::Duration};
 

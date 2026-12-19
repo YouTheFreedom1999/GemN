@@ -1,6 +1,6 @@
 # GemN Rust API 速查
 
-[运行第一个模型](../README.md) · [AI 建模指南](../docs/AI建模指南.md) · [架构设计](../docs/架构设计.md) · [扩展验收](../docs/扩展验收.md)
+[运行第一个模型](../README.md) · [AI 建模指南](MODELING.md) · [架构设计](INTERNALS.md) · [测试与验收](VALIDATION.md)
 
 默认从 `gemn` 根导入类型和 `registers!` 宏。标准组件在 `gemn::components`，系统描述在 `gemn::assembly`。仅解析或导出 TOML 时需要 Cargo 的 `config` 功能。完整类型签名可用 `cargo doc --locked --all-features --no-deps --open` 查看。
 
@@ -13,8 +13,6 @@
 | 消息或反向反馈 | `sim.connect`、`Link`、`ctx.send_bytes` | 到达时间由传输决定，时钟接收端再对齐到采样沿 |
 | 按事件处理 | `Model::on_event` | 同一时间、轮次、目标的消息一次交付 |
 | 内部推进或超时 | `active`、`keep_active`、`after_cycles`、`at` | 续跑只请求下一沿，定时器追加带载荷的事件 |
-
-**分段控制**　`sim.start(options)?` 返回 `Session<M>`，`run_until(t)?` 执行到 t 之前，`step()?` 走一拍，`resize(n)?` 调整工作线程，`resume()?` 跑至结束并返回 `Report<M>`。见 [完整控制 API](session.md)。
 
 **时间单位**　`Tick = u64` 是全局整数时间。周期为 P 的模块在 0、P、2P… 采样。到达时刻 t 对应的采样沿为 `ceil(t / P) × P`。例如 P 为 4，到达时刻 9、11 的两包同在 12 采样。各包的 `Event.at` 保留 9、11，回调中的 `ctx.now()` 是 12。
 
@@ -48,46 +46,7 @@
 | `Reg::new(v)`、`reg.read()`、`reg.get()` | 初值为 v。`read` 需要 `T: Copy`，`get` 返回 `&T` |
 | `reg.write(v)`、`registers!(a, b);` | 写暂存值，同一字段最后一次写生效。在 `impl Model` 中列出所有待提交字段。漏列的字段不会自动提交。普通字段立即修改 |
 
-### 一个可执行的时序检查
-
-周期为 4，初始预约的两条通知在同一沿采样。这里同时核对到达时刻、实际回调次数和提交后的状态。
-
-```rust
-use gemn::{Context, Error, Event, Model, Options, Placement, Reg, Setup, Simulation, registers};
-
-struct Counter(Reg<usize>);
-impl Model<()> for Counter {
-    registers!(0);
-    fn setup(&self, s: &mut Setup) {
-        s.clock(4);
-        s.start();
-    }
-    fn tick(&mut self, ctx: &mut Context<()>, batch: &[Event<()>]) -> Result<(), Error> {
-        if ctx.now() == 0 {
-            ctx.at(9, ())?;
-            ctx.at(11, ())?;
-        } else {
-            assert_eq!(ctx.now(), 12);
-            assert_eq!(batch.iter().map(|e| e.at).collect::<Vec<_>>(), [9, 11]);
-            self.0.write(self.0.read() + batch.len());
-            assert_eq!(self.0.read(), 0);
-        }
-        Ok(())
-    }
-    fn finish(&self) -> Result<(), Error> {
-        assert_eq!(self.0.read(), 2);
-        Ok(())
-    }
-}
-
-fn main() -> Result<(), Error> {
-    let mut sim = Simulation::new();
-    sim.add("chip0.counter", Placement::new(0, 0), Counter(Reg::new(0)));
-    let report = sim.run(Options::default())?;
-    assert_eq!((report.events, report.stats[0].ticks, report.last_tick), (2, 2, 12));
-    Ok(())
-}
-```
+[时钟回归](../tests/clock.rs) 中，周期为 4 的 `Sampler` 只执行一次 `tick`。全局 Tick 4 时，它一次采样四条消息，原到达时间为 1、3、4、4，后两条来自同拍的不同轮次。运行 `cargo test --locked --test clock off_edge_and_delta_round` 可核对批次、顺序和执行次数。
 
 ## 3　收发消息和预约时间
 
@@ -124,7 +83,8 @@ fn main() -> Result<(), Error> {
 | `sim.wire(src, out, dst, input)?` | 组合信号可扇出，每个输入仅一个驱动。消息和 Wire 的端口编号独立。`WireEdge` 用上述四个编号表示一条边 |
 | `sim.inject(dst, input, at, payload)?` | 在运行前按绝对 Tick 注入消息，轮次 0，同目标同时间按注入次序排序 |
 | `sim.plan(&opts)?` | 返回 `Plan`，预检组合图、归属和映射，保留模拟器实例 |
-| `sim.run(opts)?` | 消耗模拟器和选项，返回 `Report<M>`。切换配置时按相同顺序重新建模和注入 |
+| `sim.run(opts)?` | 消耗模拟器和选项，跑到结束并返回 `Report<M>`。各次独立对照按相同顺序重新建模和注入 |
+| `sim.start(opts)?` | 返回暂停的 `Session<M>`，支持分段推进、补充输入、调整线程和继续运行。见 [Session API](session.md) |
 
 ### System 和 TOML
 
@@ -134,11 +94,11 @@ fn main() -> Result<(), Error> {
 - `LinkSpec` 含 `from, out, to, input, latency, bytes_per_tick`，其中端点为名称，最后一项是 `Option<u64>`。`WireSpec` 只需要前四项。
 - `system.validate()?` 校验清单，`system.id(name)?` 查询 ID。`system.build(factory)?` 返回全新 `Simulation<M>`。工厂依次接收 `&NodeSpec`，返回 `Result<Box<dyn Model<M>>, Error>`。时钟和组合依赖由后续 `plan` 或 `run` 校验。
 
-开启 `config` 后可用 `System::parse(text)?`，也可用别名 `gemn::config::Topology`。`parse_with_limit(text, n)?` 指定展开预算，默认 1,000,000 项，节点、连线、覆盖和 Wire 均计入。硬件用 `[[nodes]]`、`[[links]]`、`[[wires]]` 声明，`[grid]` 配合 `{chip}` 和 `{core}` 展开。消息连接支持 `pair`、`ring`、`mesh`，网格的 `columns` 必须整除芯片数。显式 `replace = true` 只接受具体端点，每个出口最多覆盖一次。参见 [配置样例](../docs/系统装配.md)。
+开启 `config` 后可用 `System::parse(text)?`，也可用别名 `gemn::config::Topology`。`parse_with_limit(text, n)?` 指定展开预算，默认 1,000,000 项，节点、连线、覆盖和 Wire 均计入。模板、网格端口、覆盖规则和完整配置见 [系统装配](ASSEMBLY.md)。
 
 ## 5　运行选项与结果
 
-[分域和映射](../src/plan.rs) · [运行与统计](../src/runtime.rs) · [并行策略](../docs/并行运行.md)
+[分域和映射](../src/plan.rs) · [运行与统计](../src/runtime.rs) · [并行策略](INTERNALS.md)
 
 `Options::default()` 按 Chip 分域，用一个工作线程。要建立单域基准，显式选择 `Partition::Single`。开启 `config` 后，运行选项用独立的 `Options::from_toml(text)?` 读取。
 
@@ -156,7 +116,7 @@ fn main() -> Result<(), Error> {
 | `max_rounds` | `1024` | 正的 `u32`，每个时刻允许的轮次从 0 到上限减 1 |
 | `max_events` | `u64::MAX` | 全局执行预算。每次时序或事件回调消耗 `max(1, batch.len())`，可用于限制空输入自唤醒 |
 
-**复用负载统计**　`Profile::from_trace(&report)?` 要求完整轨迹。`work` 按实例名累计收到的事件，含定时器。`traffic` 按 `(源实例名, 输出口)` 统计发往其他实例的消息。未提供的权重按 1 计算。空拍和复杂回调的成本需自行估计。开启 `config` 后用 `profile.to_toml()?` 和 `Profile::from_toml(text)?` 单独存取。
+**负载统计**　`Profile::from_trace(&report)?` 要求完整轨迹。`work` 按实例名累计收到的事件，含定时器。`traffic` 按 `(源实例名, 输出口)` 统计发往其他实例的消息。缺失的权重按 1 计算，失效的路径或端口会报错。开启 `config` 后用 `profile.to_toml()?` 和 `Profile::from_toml(text)?` 单独存取。
 
 | 读取项 | 含义 |
 |---|---|
@@ -179,19 +139,21 @@ fn main() -> Result<(), Error> {
 
 ## 6　可选标准组件
 
-[组件源码](../src/components.rs) · [时序和示例](../docs/标准组件.md)
+[组件源码](../src/components.rs) · [组件回归](../tests/components.rs) · [反压时序](TLA.md)
 
 通过 `gemn::components` 导入。组件方法立即更新本地状态，不会安排回调。先读旧状态，完成决策后每沿推进一次。需要继续工作时显式安排唤醒。
 
 | 组件与主要方法 | 返回与边界 |
 |---|---|
 | `Fifo::new(depth)?` | `len()`、`is_empty()`、`is_full()` 查看占用。`front()` 借用队首，`push(v)?` 入队，`pop()` 返回 `Option<T>`。`step(pop, push)?` 原子执行出入并返回原队首或 `None`，满可换头，空时不能直接取走新写值 |
-| `Credit::new(capacity)?`、`with_balance(capacity, balance)?` | 前者初始满额。`available()`、`balance()` 查询可用性和余量。`step(returned, spent)?` 先返还再扣减，越界保持原值。单项可用 `restore(n)?` 或 `consume(n)?` |
+| `Credit::new(capacity)?`、`with_balance(capacity, balance)?` | 前者初始满额。`available()`、`balance()` 查询可用性和余量。`step(returned, spent)?` 先返还再扣减，越界保持原值。事务身份由模型核对。单项可用 `restore(n)?` 或 `consume(n)?` |
 | `ReadyValid::<T>::default()` | `offer(v)` 已占用时返回 `Err(v)`。`valid()`、`payload()` 只读。`transfer(ready)` 在握手成功时返回 `Some(v)` 并清空 |
 | `Pipeline::new(depth)?` | `is_empty()` 查询是否空闲，`output()` 看末级，`input_ready(ready)` 查能否推进。`step(input, ready) -> Result<Option<T>, T>`，输出阻塞时整线停顿，新输入通过 `Err(v)` 退回 |
-| `Sram::new(words, initial)?` | `T: Clone`。`step(read, write)?` 接收 `Option<usize>` 和 `Option<(usize, T)>`，同址读旧值。先读 `output()` 再推进，推进后得到下一拍输出。地址越界会取消本次操作 |
-| `Arbiter::new(n, policy)?` | `Policy::Fixed` 或 `Policy::RoundRobin`。`select(&requests)?` 只查询。`step(&requests, ready)?` 返回授权输入号 `Option<usize>`，仅成功才轮转 |
+| `Sram::new(words, initial)?` | `T: Clone`。`step(read, write)?` 接收 `Option<usize>` 和 `Option<(usize, T)>`，同址读旧值。先读 `output()` 再推进，推进后得到下一拍输出，无读请求时为 `None`。地址越界取消本次操作 |
+| `Arbiter::new(n, policy)?` | `Policy::Fixed` 从低编号起选，`Policy::RoundRobin` 轮询。`select(&requests)?` 只查询。`step(&requests, ready)?` 返回授权输入号 `Option<usize>`，仅成功才轮转 |
 | `Timer::default()` | `at(t)`、`after(now, dt)?` 写本地截止时间，后者返回绝对 Tick。另调用 `ctx.at` 预约通知。`deadline()` 查询，`cancel()` 取消本地截止时间，`fire(now)` 到期返回真并清除。旧通知可能仍会到达 |
+
+**反压用例**　[发送端](../tests/components.rs) 初始有两个额度。第 1 拍第二包遇忙，队首与余额保持。`watch_link` 在第 2 拍唤醒重试，两包在 9、11 到达，额度在 12、14 返还。若队首载荷无法复制，可在同一回调中先查 `ctx.ready(out)?` 和额度，再取包并立即发送。
 
 ## 7　错误处理
 

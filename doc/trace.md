@@ -27,7 +27,9 @@ fn deliveries<M: Send>(sim: Simulation<M>, dir: &Path) -> Result<Vec<Record>, Er
 }
 ```
 
-这里采集整个运行期间的交付，离线取执行时间 `[100,120)`。若只关心这段时间，把起止时间设到 `cfg.filter` 中，可以直接省去其余记录。`subtree` 精确匹配实例或以点分隔的子树，`chip0` 不会选中 `chip01`。未命中会报错。`nodes` 和 `kinds` 各自允许多选，留空表示不限。不同条件取交集，`fields` 中每个字段都要匹配。节点、时间、种类和 `cfg.max_level` 可以提前筛选，事务和字段在构造记录后核对。等级用于采集期筛选，不写入文件。用 `gemn::trace!(ctx, 2, Grant { packet, dest })?` 标注等级，内置事件和未标注的事件等级为 0。详见 [自定义埋点和触发器](DEBUG.md)。
+- **范围**　这里先采集再查询 `[100,120)`。将时间范围放进 `cfg.filter` 可直接省去其余记录。`subtree` 匹配整段路径，`chip0` 不会选中 `chip01`，未命中会报错。
+- **筛选**　`nodes` 和 `kinds` 可多选，留空不限。各条件取交集。节点、时间、种类和 `cfg.max_level` 可提前筛选，事务和 `fields` 在构造记录后逐项核对。
+- **等级**　`gemn::trace!(ctx, 2, Grant { packet, dest })?` 只发给允许等级 2 的通道。内置事件和未标注的事件等级为 0。等级只用于采集，不写入文件。见 [自定义埋点和触发器](DEBUG.md)。
 
 ## 一条记录说明什么
 
@@ -38,7 +40,7 @@ t=4  发出 send          t=7  到达              t=8  接收方采样 delivery
 ```
 
 - `event = (src, seq)` 在一次运行内标识一条消息。外部注入用 `src=None`。`round` 是事件所在的同拍轮次，`dst/out/input` 表示目标节点、源出口和目标入口。`delivery` 也包含注入和定时器到期。
-- `transaction` 用于串起业务事务，`parents` 可以表示多个直接原因。单输入回调默认继承来源。批量接收、延迟转发或合并时，模型应随队列项保存来源，并在发送前用 `ctx.trace_cause` 指定。缺少上下文时不能靠时间相近推断因果。
+- `transaction` 用于串起业务事务，`parents` 可以表示多个直接原因。单输入回调默认继承来源。批量接收、延迟转发或合并时，模型应随队列项保存来源，并在发送前用 `ctx.trace_cause(root, &parents)` 指定。该设置持续到本次回调结束或再次覆盖，见 [合并与定时转发用例](../tests/observe.rs)。缺少上下文时不能靠时间相近推断因果。
 - `kind` 还包括 `timer`、`busy`、`tick`、`state` 和自定义事件。`fields` 保存具名 `u64` 字段，如 `busy.until`、`tick.batch`。`state` 记录可观察字段的值变化。包号、虚通道、仲裁结果等可以通过自定义事件显式写出。记录字段只用于诊断，模型行为不要依赖采集是否启用。
 
 ## 选择通道和溢出策略
