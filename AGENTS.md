@@ -1,0 +1,7 @@
+# 在 GemN 上写模拟器
+
+- [AI 建模指南](docs/AI建模指南.md) 列出模型接口、时序和交付检查项。[架构设计](docs/架构设计.md) 解释内核和跨域机制。
+- [最小例子](examples/forwarder.rs) 演示反压和单域、多域对照。[双出口 Router](tests/router_flow.rs) 演示仲裁、多播、额度跟踪和错误定位。
+- 先写出端口、时钟、容量、同拍读写和反馈规则，列出手算时间线。硬件模型通过 `Context` 收发，线程与分域放在运行选项中。
+- 每个 `Reg` 字段列入 `registers!`。限速出口接受后才出队和扣额度。空闲推进依靠定时器、订阅或 `active()`。在 `finish` 检查剩余事务。
+- 从 `cargo run --locked --example forwarder` 开始。全功能回归用 `cargo test --locked --all-features --all-targets`，文档样例另跑 `cargo test --locked --all-features --doc`。复现并行问题见 [扩展验收](docs/扩展验收.md)。

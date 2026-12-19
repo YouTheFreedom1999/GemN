@@ -2,6 +2,14 @@
 
 用 Rust 写硬件仿真模型。你描述一拍内的行为，内核负责找出下一次需要工作的模块。通过运行选项可以把同一份模型放在一个域里跑，也可以按 Chip、Core 或自定义层次分域并行。
 
+## 给 AI 编写模拟器
+
+从 [AI 建模指南](docs/AI建模指南.md) 开始。用 [最小转发模块](examples/forwarder.rs) 跑通反压和三种运行方式，再用 [Router 集成用例](tests/router_flow.rs) 参考双出口授权、额度跟踪和异常定位。最新验证见 [扩展验收](docs/扩展验收.md)。
+
+```sh
+cargo run --locked --example forwarder
+```
+
 ## 先跑三个例子
 
 使用 Rust stable，工程采用 2024 edition。内核运行只依赖标准库。用 TOML 装配时再启用 `config`。
@@ -86,7 +94,7 @@ let opts = Options { partition: Partition::Core, workers: 8, ..Default::default(
 
 - [架构设计和十二项决策](docs/架构设计.md) · [标准组件](docs/标准组件.md) · [系统装配](docs/系统装配.md) · [并行运行](docs/并行运行.md)
 - [单槽额度](examples/credit.rs) · [双出口仲裁](examples/router.rs) · [显式接线](examples/topology.toml) · [480 个核和 480 个 Router](examples/scale.rs)
-- [验收方案](docs/验收方案.md) · [本轮回归](docs/新版回归记录.md) · [TLA+ 实验](formal/README.md) · [原型记录](docs/回归记录.md)
+- [验收方案](docs/验收方案.md) · [本轮回归](docs/扩展验收.md) · [TLA+ 实验](formal/README.md) · [原型记录](docs/回归记录.md)
 
 ## 调试与回归
 
